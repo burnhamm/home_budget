@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+data/
+backups/
+*.db
+*.sqlite
+*.sqlite3
+config.toml

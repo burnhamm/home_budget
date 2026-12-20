@@ -1,0 +1,22 @@
+# systemd unit for the Home Budget app.
+# Adjust User and the /home/pi/budget paths, then:
+#   sudo cp deploy/budget.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now budget
+[Unit]
+Description=Home Budget web app
+After=network.target
+
+[Service]
+Type=simple
+User=pi
+WorkingDirectory=/home/pi/budget
+ExecStart=/home/pi/budget/.venv/bin/python -m app
+# Settings can also live in /home/pi/budget/config.toml.
+Environment=BUDGET_DB_PATH=/home/pi/budget/data/budget.db
+Environment=BUDGET_HOST=0.0.0.0
+Environment=BUDGET_PORT=8000
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

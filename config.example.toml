@@ -1,0 +1,5 @@
+# Copy to config.toml (or point BUDGET_CONFIG at another file).
+# Environment variables BUDGET_DB_PATH, BUDGET_HOST, BUDGET_PORT override these values.
+db_path = "data/budget.db"
+host = "127.0.0.1"
+port = 8000
