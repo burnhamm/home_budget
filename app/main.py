@@ -44,13 +44,39 @@ def _check_name(value: str) -> str:
     return value
 
 
+ACCOUNT_ICONS = {
+    "wallet", "bank", "card", "cash", "piggy", "chart", "home", "car",
+    "plane", "gift", "briefcase", "coins", "globe", "heart",
+}
+
+
+def _check_color(v: str) -> str:
+    if not COLOR_RE.match(v):
+        raise ValueError("color must look like #rrggbb")
+    return v.lower()
+
+
 class AccountIn(BaseModel):
     name: str = Field(max_length=100)
     currency: str
-    starting_balance: int = 0  # minor units, may be negative (e.g. a credit card)
+    kind: Literal["regular", "savings"] = "regular"
+    color: str = "#6366f1"
+    icon: str = "wallet"
+    # Current balance in minor units, may be negative (e.g. a credit card).
+    # On create: the opening balance (default 0). On update: omit to keep it, or give a
+    # value to adjust the balance manually.
+    balance: Optional[int] = None
 
     _name = field_validator("name")(_check_name)
     _cur = field_validator("currency")(_check_currency)
+    _color = field_validator("color")(_check_color)
+
+    @field_validator("icon")
+    @classmethod
+    def _icon(cls, v: str) -> str:
+        if v not in ACCOUNT_ICONS:
+            raise ValueError(f"unknown icon '{v}'")
+        return v
 
 
 class CategoryIn(BaseModel):
@@ -60,12 +86,7 @@ class CategoryIn(BaseModel):
 
     _name = field_validator("name")(_check_name)
 
-    @field_validator("color")
-    @classmethod
-    def _color(cls, v: str) -> str:
-        if not COLOR_RE.match(v):
-            raise ValueError("color must look like #rrggbb")
-        return v.lower()
+    _color = field_validator("color")(_check_color)
 
 
 class TransactionIn(BaseModel):
@@ -73,8 +94,19 @@ class TransactionIn(BaseModel):
     account_id: int
     category_id: int
     type: TxType
-    amount: int = Field(gt=0, description="Positive amount in minor units")
+    amount: int = Field(gt=0, description="Transaction amount, minor units of `currency`")
+    currency: Optional[str] = Field(default=None, description="Defaults to the account's currency")
+    account_amount: Optional[int] = Field(
+        default=None, gt=0,
+        description="Amount applied to the account, in its currency. Required when `currency` "
+                    "differs from the account's currency; otherwise equal to `amount`.",
+    )
     note: Optional[str] = Field(default=None, max_length=500)
+
+    @field_validator("currency")
+    @classmethod
+    def _currency(cls, v: Optional[str]) -> Optional[str]:
+        return None if v is None else _check_currency(v)
 
     @field_validator("note")
     @classmethod
@@ -165,11 +197,13 @@ def meta():
 # --------------------------------------------------------------------------- accounts
 
 ACCOUNT_SELECT = """
-SELECT a.id, a.name, a.currency, a.starting_balance,
+SELECT a.id, a.name, a.currency, a.kind, a.archived, a.color, a.icon,
        a.starting_balance
-         + COALESCE(SUM(CASE WHEN t.type = 'income'  THEN t.amount END), 0)
-         - COALESCE(SUM(CASE WHEN t.type = 'expense' THEN t.amount END), 0) AS balance,
-       COUNT(t.id) AS transaction_count
+         + COALESCE(SUM(CASE WHEN t.type = 'income'  THEN t.account_amount END), 0)
+         - COALESCE(SUM(CASE WHEN t.type = 'expense' THEN t.account_amount END), 0) AS balance,
+       COUNT(t.id) AS transaction_count,
+       COUNT(CASE WHEN substr(t.date, 1, 4) = strftime('%Y', 'now', 'localtime') THEN 1 END)
+         AS transactions_this_year
 FROM accounts a LEFT JOIN transactions t ON t.account_id = a.id
 """
 
@@ -178,21 +212,24 @@ def fetch_account(conn: sqlite3.Connection, account_id: int) -> dict:
     row = conn.execute(ACCOUNT_SELECT + " WHERE a.id = ? GROUP BY a.id", (account_id,)).fetchone()
     if row is None:
         raise HTTPException(404, f"account {account_id} not found")
-    return dict(row)
+    account = dict(row)
+    account["archived"] = bool(account["archived"])
+    return account
 
 
 @api.get("/accounts")
 def list_accounts(conn=Depends(get_conn)):
     rows = conn.execute(ACCOUNT_SELECT + " GROUP BY a.id ORDER BY a.name COLLATE NOCASE")
-    return [dict(r) for r in rows]
+    return [{**dict(r), "archived": bool(r["archived"])} for r in rows]
 
 
 @api.post("/accounts", status_code=201)
 def create_account(body: AccountIn, conn=Depends(get_conn)):
     try:
         cur = conn.execute(
-            "INSERT INTO accounts (name, currency, starting_balance) VALUES (?, ?, ?)",
-            (body.name, body.currency, body.starting_balance),
+            "INSERT INTO accounts (name, currency, kind, color, icon, starting_balance) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (body.name, body.currency, body.kind, body.color, body.icon, body.balance or 0),
         )
         conn.commit()
     except sqlite3.IntegrityError:
@@ -209,10 +246,13 @@ def update_account(account_id: int, body: AccountIn, conn=Depends(get_conn)):
             "cannot change the currency of an account that has transactions "
             "(their amounts are in the old currency)",
         )
+    # Manual balance adjustment: shift the hidden opening offset by the difference.
+    offset_shift = 0 if body.balance is None else body.balance - existing["balance"]
     try:
         conn.execute(
-            "UPDATE accounts SET name = ?, currency = ?, starting_balance = ? WHERE id = ?",
-            (body.name, body.currency, body.starting_balance, account_id),
+            "UPDATE accounts SET name = ?, currency = ?, kind = ?, color = ?, icon = ?, "
+            "starting_balance = starting_balance + ? WHERE id = ?",
+            (body.name, body.currency, body.kind, body.color, body.icon, offset_shift, account_id),
         )
         conn.commit()
     except sqlite3.IntegrityError:
@@ -222,14 +262,28 @@ def update_account(account_id: int, body: AccountIn, conn=Depends(get_conn)):
 
 @api.delete("/accounts/{account_id}", status_code=204)
 def delete_account(account_id: int, conn=Depends(get_conn)):
+    """Only accounts without any transactions can be deleted; others can be archived."""
     existing = fetch_account(conn, account_id)
     if existing["transaction_count"] > 0:
         raise HTTPException(
             409,
-            f"account has {existing['transaction_count']} transaction(s); delete or move them first",
+            f"account has {existing['transaction_count']} transaction(s); archive it instead",
         )
     conn.execute("DELETE FROM accounts WHERE id = ?", (account_id,))
     conn.commit()
+
+
+class ArchiveIn(BaseModel):
+    archived: bool
+
+
+@api.put("/accounts/{account_id}/archived")
+def set_archived(account_id: int, body: ArchiveIn, conn=Depends(get_conn)):
+    """Archive or restore an account. Accounts are archived instead of deleted."""
+    fetch_account(conn, account_id)
+    conn.execute("UPDATE accounts SET archived = ? WHERE id = ?", (int(body.archived), account_id))
+    conn.commit()
+    return fetch_account(conn, account_id)
 
 
 # --------------------------------------------------------------------------- categories
@@ -298,8 +352,9 @@ def delete_category(category_id: int, conn=Depends(get_conn)):
 # --------------------------------------------------------------------------- transactions
 
 TX_SELECT = """
-SELECT t.id, t.date, t.type, t.amount, t.note,
-       t.account_id, a.name AS account_name, a.currency,
+SELECT t.id, t.date, t.type, t.amount, t.currency, t.account_amount, t.note,
+       t.account_id, a.name AS account_name, a.currency AS account_currency,
+       a.archived AS account_archived, a.color AS account_color, a.icon AS account_icon,
        t.category_id, c.name AS category_name, c.color AS category_color
 FROM transactions t
 JOIN accounts a ON a.id = t.account_id
@@ -307,8 +362,19 @@ JOIN categories c ON c.id = t.category_id
 """
 
 
-def validate_transaction(conn: sqlite3.Connection, body: TransactionIn) -> None:
-    get_or_404(conn, "accounts", body.account_id)
+def require_active_account(conn: sqlite3.Connection, account_id: int) -> None:
+    """Archived accounts are frozen: no transactions can be added, changed or removed."""
+    account = get_or_404(conn, "accounts", account_id)
+    if account["archived"]:
+        raise HTTPException(
+            409, f"account '{account['name']}' is archived; restore it to change its transactions"
+        )
+
+
+def validate_transaction(conn: sqlite3.Connection, body: TransactionIn) -> tuple[str, int]:
+    """Check the transaction; return its (currency, account_amount)."""
+    require_active_account(conn, body.account_id)
+    account = get_or_404(conn, "accounts", body.account_id)
     category = get_or_404(conn, "categories", body.category_id)
     if category["type"] != body.type:
         raise HTTPException(
@@ -316,13 +382,31 @@ def validate_transaction(conn: sqlite3.Connection, body: TransactionIn) -> None:
             f"category '{category['name']}' is an {category['type']} category "
             f"but the transaction is an {body.type}",
         )
+    currency = body.currency or account["currency"]
+    if currency == account["currency"]:
+        if body.account_amount is not None and body.account_amount != body.amount:
+            raise HTTPException(
+                422, "account_amount must equal amount when the transaction is in the account's currency"
+            )
+        return currency, body.amount
+    if body.account_amount is None:
+        raise HTTPException(
+            422,
+            f"the transaction is in {currency} but the account is in {account['currency']}: "
+            f"give the amount applied to the account (account_amount)",
+        )
+    return currency, body.account_amount
 
 
 def fetch_transaction(conn: sqlite3.Connection, tx_id: int) -> dict:
     row = conn.execute(TX_SELECT + " WHERE t.id = ?", (tx_id,)).fetchone()
     if row is None:
         raise HTTPException(404, f"transaction {tx_id} not found")
-    return dict(row)
+    return _tx_dict(row)
+
+
+def _tx_dict(row: sqlite3.Row) -> dict:
+    return {**dict(row), "account_archived": bool(row["account_archived"])}
 
 
 @api.get("/transactions")
@@ -330,9 +414,17 @@ def list_transactions(
     account_id: Optional[int] = None,
     category_id: Optional[int] = None,
     month: Optional[str] = Query(default=None, description="YYYY-MM"),
+    date_from: Optional[dt.date] = Query(default=None, description="inclusive"),
+    date_to: Optional[dt.date] = Query(default=None, description="inclusive"),
     conn=Depends(get_conn),
 ):
     where, params = [], []
+    if date_from is not None:
+        where.append("t.date >= ?")
+        params.append(date_from.isoformat())
+    if date_to is not None:
+        where.append("t.date <= ?")
+        params.append(date_to.isoformat())
     if account_id is not None:
         where.append("t.account_id = ?")
         params.append(account_id)
@@ -347,16 +439,18 @@ def list_transactions(
     if where:
         sql += " WHERE " + " AND ".join(where)
     sql += " ORDER BY t.date DESC, t.id DESC"
-    return [dict(r) for r in conn.execute(sql, params)]
+    return [_tx_dict(r) for r in conn.execute(sql, params)]
 
 
 @api.post("/transactions", status_code=201)
 def create_transaction(body: TransactionIn, conn=Depends(get_conn)):
-    validate_transaction(conn, body)
+    currency, account_amount = validate_transaction(conn, body)
     cur = conn.execute(
-        "INSERT INTO transactions (date, account_id, category_id, type, amount, note) "
-        "VALUES (?, ?, ?, ?, ?, ?)",
-        (body.date.isoformat(), body.account_id, body.category_id, body.type, body.amount, body.note),
+        "INSERT INTO transactions "
+        "(date, account_id, category_id, type, amount, currency, account_amount, note) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (body.date.isoformat(), body.account_id, body.category_id, body.type,
+         body.amount, currency, account_amount, body.note),
     )
     conn.commit()
     return fetch_transaction(conn, cur.lastrowid)
@@ -364,13 +458,14 @@ def create_transaction(body: TransactionIn, conn=Depends(get_conn)):
 
 @api.put("/transactions/{tx_id}")
 def update_transaction(tx_id: int, body: TransactionIn, conn=Depends(get_conn)):
-    get_or_404(conn, "transactions", tx_id)
-    validate_transaction(conn, body)
+    old = get_or_404(conn, "transactions", tx_id)
+    require_active_account(conn, old["account_id"])
+    currency, account_amount = validate_transaction(conn, body)
     conn.execute(
         "UPDATE transactions SET date = ?, account_id = ?, category_id = ?, type = ?, "
-        "amount = ?, note = ? WHERE id = ?",
+        "amount = ?, currency = ?, account_amount = ?, note = ? WHERE id = ?",
         (body.date.isoformat(), body.account_id, body.category_id, body.type,
-         body.amount, body.note, tx_id),
+         body.amount, currency, account_amount, body.note, tx_id),
     )
     conn.commit()
     return fetch_transaction(conn, tx_id)
@@ -378,7 +473,8 @@ def update_transaction(tx_id: int, body: TransactionIn, conn=Depends(get_conn)):
 
 @api.delete("/transactions/{tx_id}", status_code=204)
 def delete_transaction(tx_id: int, conn=Depends(get_conn)):
-    get_or_404(conn, "transactions", tx_id)
+    old = get_or_404(conn, "transactions", tx_id)
+    require_active_account(conn, old["account_id"])
     conn.execute("DELETE FROM transactions WHERE id = ?", (tx_id,))
     conn.commit()
 
@@ -487,7 +583,7 @@ def summary(
     rows = conn.execute(
         """
         SELECT a.currency, t.type, t.category_id, c.name, c.color,
-               SUM(t.amount) AS amount, COUNT(*) AS n
+               SUM(t.account_amount) AS amount, COUNT(*) AS n
         FROM transactions t
         JOIN accounts a ON a.id = t.account_id
         JOIN categories c ON c.id = t.category_id
@@ -532,7 +628,7 @@ def summary(
     t_start, _ = month_bounds(trend_months[0])
     trend_rows = conn.execute(
         """
-        SELECT substr(t.date, 1, 7) AS month, a.currency, t.type, SUM(t.amount) AS amount
+        SELECT substr(t.date, 1, 7) AS month, a.currency, t.type, SUM(t.account_amount) AS amount
         FROM transactions t JOIN accounts a ON a.id = t.account_id
         WHERE t.date >= ? AND t.date < ?
         GROUP BY month, a.currency, t.type

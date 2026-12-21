@@ -19,16 +19,16 @@ def cat_id(client, name):
     return next(c["id"] for c in client.get("/api/categories").json() if c["name"] == name)
 
 
-def make_account(client, name="Main", currency="EUR", start=0):
-    r = client.post("/api/accounts", json={"name": name, "currency": currency, "starting_balance": start})
+def make_account(client, name="Main", currency="EUR", balance=0, **extra):
+    r = client.post("/api/accounts", json={"name": name, "currency": currency, "balance": balance, **extra})
     assert r.status_code == 201, r.text
     return r.json()
 
 
-def add_tx(client, account, category, type_, amount, date="2026-11-15", note=None):
+def add_tx(client, account, category, type_, amount, date="2026-11-15", note=None, **extra):
     return client.post("/api/transactions", json={
         "date": date, "account_id": account, "category_id": category,
-        "type": type_, "amount": amount, "note": note,
+        "type": type_, "amount": amount, "note": note, **extra,
     })
 
 
@@ -57,12 +57,50 @@ def test_fresh_db_has_defaults(client):
     assert client.get("/").status_code == 200
 
 
-def test_account_balance(client):
-    acc = make_account(client, start=10000)
+def account(client, account_id):
+    return next(a for a in client.get("/api/accounts").json() if a["id"] == account_id)
+
+
+def test_balance_follows_transactions(client):
+    acc = make_account(client, balance=10000)
+    assert acc["balance"] == 10000
     assert add_tx(client, acc["id"], cat_id(client, "Salary"), "income", 5000).status_code == 201
-    assert add_tx(client, acc["id"], cat_id(client, "Groceries"), "expense", 1234).status_code == 201
-    accounts = client.get("/api/accounts").json()
-    assert accounts[0]["balance"] == 10000 + 5000 - 1234
+    tx = add_tx(client, acc["id"], cat_id(client, "Groceries"), "expense", 1234).json()
+    assert account(client, acc["id"])["balance"] == 10000 + 5000 - 1234
+    client.delete(f"/api/transactions/{tx['id']}")
+    assert account(client, acc["id"])["balance"] == 15000
+
+
+def test_manual_balance_adjustment(client):
+    acc = make_account(client, balance=10000)
+    add_tx(client, acc["id"], cat_id(client, "Groceries"), "expense", 2000)
+    base = {"name": "Main", "currency": "EUR"}
+    # omitting balance keeps it
+    r = client.put(f"/api/accounts/{acc['id']}", json={**base, "color": "#ff0000"})
+    assert r.json()["balance"] == 8000 and r.json()["color"] == "#ff0000"
+    # setting it adjusts it; later transactions still apply on top
+    assert client.put(f"/api/accounts/{acc['id']}", json={**base, "balance": 50000}).json()["balance"] == 50000
+    add_tx(client, acc["id"], cat_id(client, "Groceries"), "expense", 1000)
+    assert account(client, acc["id"])["balance"] == 49000
+
+
+def test_account_kind_color_icon(client):
+    acc = make_account(client, "Rainy day", kind="savings", color="#22C55E", icon="piggy")
+    assert (acc["kind"], acc["color"], acc["icon"], acc["archived"]) == ("savings", "#22c55e", "piggy", False)
+    assert client.post("/api/accounts", json={"name": "X", "currency": "EUR", "icon": "nope"}).status_code == 422
+    assert client.post("/api/accounts", json={"name": "X", "currency": "EUR", "kind": "other"}).status_code == 422
+    assert client.post("/api/accounts", json={"name": "X", "currency": "EUR", "color": "red"}).status_code == 422
+
+
+def test_transactions_this_year(client):
+    import datetime as dt
+    acc = make_account(client)
+    g = cat_id(client, "Groceries")
+    year = dt.date.today().year
+    add_tx(client, acc["id"], g, "expense", 100, date=f"{year}-01-01")
+    add_tx(client, acc["id"], g, "expense", 100, date=f"{year - 1}-12-31")
+    a = account(client, acc["id"])
+    assert (a["transaction_count"], a["transactions_this_year"]) == (2, 1)
 
 
 # --------------------------------------------------------------- validation
@@ -93,16 +131,50 @@ def test_rejects_unknown_account_and_currency(client):
     assert r.status_code == 422
 
 
-def test_cannot_delete_account_with_transactions(client):
+def test_archived_account_is_frozen(client):
     acc = make_account(client)
-    add_tx(client, acc["id"], cat_id(client, "Groceries"), "expense", 100)
-    assert client.delete(f"/api/accounts/{acc['id']}").status_code == 409
+    other = make_account(client, "Other")
+    g = cat_id(client, "Groceries")
+    tx = add_tx(client, acc["id"], g, "expense", 100).json()
+    other_tx = add_tx(client, other["id"], g, "expense", 100).json()
+
+    r = client.put(f"/api/accounts/{acc['id']}/archived", json={"archived": True})
+    assert r.status_code == 200 and r.json()["archived"] is True
+    flags = {t["id"]: t["account_archived"] for t in client.get("/api/transactions").json()}
+    assert flags == {tx["id"]: True, other_tx["id"]: False}
+
+    assert add_tx(client, acc["id"], g, "expense", 100).status_code == 409
+    body = {"date": "2026-11-02", "account_id": acc["id"], "category_id": g, "type": "expense", "amount": 5}
+    assert client.put(f"/api/transactions/{tx['id']}", json=body).status_code == 409
+    assert client.put(f"/api/transactions/{other_tx['id']}", json=body).status_code == 409  # move into it
+    assert client.delete(f"/api/transactions/{tx['id']}").status_code == 409
+    assert client.delete(f"/api/accounts/{acc['id']}").status_code == 409  # has transactions
+
+    client.put(f"/api/accounts/{acc['id']}/archived", json={"archived": False})
+    assert add_tx(client, acc["id"], g, "expense", 100).status_code == 201
+
+
+def test_migrates_old_database(tmp_path):
+    from app import db
+    path = tmp_path / "old.db"
+    conn = sqlite3.connect(path)
+    conn.executescript("""
+        CREATE TABLE accounts (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE,
+                               currency TEXT NOT NULL, starting_balance INTEGER NOT NULL DEFAULT 0);
+        INSERT INTO accounts (name, currency, starting_balance) VALUES ('Old', 'EUR', 1234);
+    """)
+    conn.close()
+    db.init_db(path)
+    db.init_db(path)  # idempotent
+    row = db.connect(path).execute("SELECT * FROM accounts").fetchone()
+    assert (row["name"], row["starting_balance"], row["kind"], row["archived"], row["icon"]) == \
+        ("Old", 1234, "regular", 0, "wallet")
 
 
 def test_cannot_change_currency_with_transactions(client):
     acc = make_account(client)
     add_tx(client, acc["id"], cat_id(client, "Groceries"), "expense", 100)
-    r = client.put(f"/api/accounts/{acc['id']}", json={"name": "Main", "currency": "PLN", "starting_balance": 0})
+    r = client.put(f"/api/accounts/{acc['id']}", json={"name": "Main", "currency": "PLN"})
     assert r.status_code == 409
 
 
@@ -183,3 +255,97 @@ def test_backup_download(client, tmp_path):
     out.write_bytes(r.content)
     names = [row[0] for row in sqlite3.connect(out).execute("SELECT name FROM accounts")]
     assert names == ["Backed up"]
+
+
+# --------------------------------------------------------------- account deletion
+
+def test_delete_account_only_without_transactions(client):
+    empty = make_account(client, "Empty")
+    used = make_account(client, "Used")
+    add_tx(client, used["id"], cat_id(client, "Groceries"), "expense", 100)
+    r = client.delete(f"/api/accounts/{used['id']}")
+    assert r.status_code == 409 and "archive" in r.json()["detail"]
+    assert client.delete(f"/api/accounts/{empty['id']}").status_code == 204
+    assert [a["name"] for a in client.get("/api/accounts").json()] == ["Used"]
+
+
+# --------------------------------------------------------------- foreign-currency transactions
+
+def test_same_currency_transaction_mirrors_amount(client):
+    acc = make_account(client, balance=10000)
+    tx = add_tx(client, acc["id"], cat_id(client, "Groceries"), "expense", 2500).json()
+    assert (tx["amount"], tx["currency"], tx["account_amount"], tx["account_currency"]) == (2500, "EUR", 2500, "EUR")
+    r = add_tx(client, acc["id"], cat_id(client, "Groceries"), "expense", 2500, currency="EUR", account_amount=2400)
+    assert r.status_code == 422
+
+
+def test_foreign_currency_transaction_charges_account_amount(client):
+    acc = make_account(client, balance=100000)  # EUR
+    g = cat_id(client, "Groceries")
+    # 50.00 USD paid with the EUR account, which was charged 46.30 EUR
+    tx = add_tx(client, acc["id"], g, "expense", 5000, currency="usd", account_amount=4630).json()
+    assert (tx["amount"], tx["currency"], tx["account_amount"], tx["account_currency"]) == (5000, "USD", 4630, "EUR")
+    assert account(client, acc["id"])["balance"] == 100000 - 4630
+    # the summary counts what hit the account, in the account's currency
+    s = client.get("/api/summary?month=2026-11").json()
+    assert s["per_currency"] == [{"currency": "EUR", "income": 0, "expense": 4630, "net": -4630, "count": 1}]
+
+
+def test_foreign_currency_requires_account_amount(client):
+    acc = make_account(client)
+    r = add_tx(client, acc["id"], cat_id(client, "Groceries"), "expense", 5000, currency="USD")
+    assert r.status_code == 422 and "account_amount" in r.json()["detail"]
+    assert add_tx(client, acc["id"], cat_id(client, "Groceries"), "expense", 5000,
+                  currency="XYZ", account_amount=1).status_code == 422
+
+
+def test_update_switches_between_currencies(client):
+    acc = make_account(client)
+    g = cat_id(client, "Groceries")
+    tx = add_tx(client, acc["id"], g, "expense", 1000).json()
+    body = {"date": "2026-11-15", "account_id": acc["id"], "category_id": g, "type": "expense",
+            "amount": 4300, "currency": "PLN", "account_amount": 1000}
+    r = client.put(f"/api/transactions/{tx['id']}", json=body).json()
+    assert (r["amount"], r["currency"], r["account_amount"]) == (4300, "PLN", 1000)
+    del body["currency"], body["account_amount"]
+    r = client.put(f"/api/transactions/{tx['id']}", json=body).json()
+    assert (r["amount"], r["currency"], r["account_amount"]) == (4300, "EUR", 4300)
+
+
+# --------------------------------------------------------------- date range filter
+
+def test_transactions_date_range(client):
+    acc = make_account(client)
+    g = cat_id(client, "Groceries")
+    for d in ["2026-11-30", "2026-12-01", "2026-12-07", "2026-12-08"]:
+        add_tx(client, acc["id"], g, "expense", 100, date=d)
+    dates = lambda q: sorted(t["date"] for t in client.get("/api/transactions?" + q).json())
+    assert dates("date_from=2026-12-01&date_to=2026-12-07") == ["2026-12-01", "2026-12-07"]  # inclusive
+    assert dates("date_from=2026-12-08") == ["2026-12-08"]
+    assert dates("date_to=2026-11-30") == ["2026-11-30"]
+    assert client.get("/api/transactions?date_from=2026-02-30").status_code == 422
+
+
+def test_migrates_old_transactions_table(tmp_path):
+    from app import db
+    path = tmp_path / "old.db"
+    conn = sqlite3.connect(path)
+    conn.executescript("""
+        CREATE TABLE accounts (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE,
+                               currency TEXT NOT NULL, starting_balance INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE categories (id INTEGER PRIMARY KEY, name TEXT NOT NULL, color TEXT NOT NULL,
+                                 type TEXT NOT NULL, UNIQUE (name, type));
+        CREATE TABLE transactions (id INTEGER PRIMARY KEY, date TEXT NOT NULL, account_id INTEGER NOT NULL,
+                                   category_id INTEGER NOT NULL, type TEXT NOT NULL,
+                                   amount INTEGER NOT NULL CHECK (amount > 0), note TEXT);
+        INSERT INTO accounts (name, currency) VALUES ('Wallet', 'PLN');
+        INSERT INTO categories (name, color, type) VALUES ('Food', '#ff0000', 'expense');
+        INSERT INTO transactions (date, account_id, category_id, type, amount, note)
+            VALUES ('2026-01-05', 1, 1, 'expense', 1999, 'lunch');
+    """)
+    conn.close()
+    db.init_db(path)
+    db.init_db(path)  # idempotent
+    rows = [dict(r) for r in db.connect(path).execute("SELECT * FROM transactions")]
+    assert rows == [{"id": 1, "date": "2026-01-05", "account_id": 1, "category_id": 1, "type": "expense",
+                     "amount": 1999, "currency": "PLN", "account_amount": 1999, "note": "lunch"}]

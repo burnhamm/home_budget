@@ -9,7 +9,8 @@ const state = {
   accounts: [],
   categories: [],
   settings: { base_currency: "EUR" },
-  txFilter: { account_id: "", category_id: "", month: currentMonth() },
+  rates: [],
+  txFilter: { account_id: "", category_id: "", period: makePeriod("month") },
   quickType: "expense",
   summaryMonth: currentMonth(),
   summaryMode: "converted", // or "per-currency"
@@ -130,9 +131,10 @@ async function api(method, path, body) {
 }
 
 async function loadBase() {
-  const [meta, accounts, categories, settings] = await Promise.all([
-    api("GET", "/meta"), api("GET", "/accounts"), api("GET", "/categories"), api("GET", "/settings"),
+  const [meta, accounts, categories, settings, rates] = await Promise.all([
+    api("GET", "/meta"), api("GET", "/accounts"), api("GET", "/categories"), api("GET", "/settings"), api("GET", "/rates"),
   ]);
+  state.rates = rates;
   state.currencies = meta.currencies;
   state.accounts = accounts;
   state.categories = categories;
@@ -184,11 +186,15 @@ function confirmDialog(title, text, okText = "Delete") {
 
 /* ----------------------------------------------------------- shared form bits */
 
+/** With `all`, lists every account (archived ones marked) for filtering; otherwise only
+ *  active accounts, since archived ones cannot take transactions. */
 function accountOptions(selected, { all = false } = {}) {
-  return (all ? `<option value="">All accounts</option>` : "") + state.accounts.map((a) =>
-    `<option value="${a.id}" ${String(a.id) === String(selected) ? "selected" : ""}>${esc(a.name)} (${a.currency})</option>`
+  const list = all ? state.accounts : activeAccounts();
+  return (all ? `<option value="">All accounts</option>` : "") + list.map((a) =>
+    `<option value="${a.id}" ${String(a.id) === String(selected) ? "selected" : ""}>${esc(a.name)} (${a.currency})${a.archived ? " · archived" : ""}</option>`
   ).join("");
 }
+function activeAccounts() { return state.accounts.filter((a) => !a.archived); }
 function categoryOptions(type, selected, { all = false } = {}) {
   const cats = state.categories.filter((c) => !type || c.type === type);
   const groups = type ? [[type, cats]] : [["expense", cats.filter((c) => c.type === "expense")], ["income", cats.filter((c) => c.type === "income")]];
@@ -223,37 +229,350 @@ function segValue(root, name) {
   return root.querySelector(`[data-seg="${name}"] button.on`).dataset.v;
 }
 
-/** Transaction form fields used by quick-add and edit modal. */
+/* ----------------------------------------------------------- periods (date filter) */
+
+function pad2(n) { return String(n).padStart(2, "0"); }
+function isoDate(d) { return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`; }
+function parseIso(s) { const [y, m, d] = s.split("-").map(Number); return new Date(y, m - 1, d); }
+function addDays(d, n) { return new Date(d.getFullYear(), d.getMonth(), d.getDate() + n); }
+function daysBetween(a, b) { return Math.round((b - a) / 86400000); }
+
+/** A filter period {kind, from, to} with inclusive ISO dates. kind: day|week|month|year|range|all.
+ *  Calendar periods always cover whole calendar units (weeks run Monday–Sunday). */
+function makePeriod(kind, anchor = new Date()) {
+  const y = anchor.getFullYear(), m = anchor.getMonth();
+  let from, to;
+  switch (kind) {
+    case "day": from = to = anchor; break;
+    case "week": from = addDays(anchor, -((anchor.getDay() + 6) % 7)); to = addDays(from, 6); break;
+    case "month": from = new Date(y, m, 1); to = new Date(y, m + 1, 0); break;
+    case "year": from = new Date(y, 0, 1); to = new Date(y, 11, 31); break;
+    default: return { kind: "all", from: null, to: null };
+  }
+  return { kind, from: isoDate(from), to: isoDate(to) };
+}
+
+/** Previous (dir = -1) or next (dir = 1) period of the same kind: whole months and years,
+ *  never a fixed number of days. A custom range moves by its own length. */
+function shiftPeriod(p, dir) {
+  if (p.kind === "all") return p;
+  const from = parseIso(p.from), to = parseIso(p.to);
+  switch (p.kind) {
+    case "day": return makePeriod("day", addDays(from, dir));
+    case "week": return makePeriod("week", addDays(from, 7 * dir));
+    case "month": return makePeriod("month", new Date(from.getFullYear(), from.getMonth() + dir, 1));
+    case "year": return makePeriod("year", new Date(from.getFullYear() + dir, 0, 1));
+    default: {
+      const len = daysBetween(from, to) + 1;
+      return { kind: "range", from: isoDate(addDays(from, dir * len)), to: isoDate(addDays(to, dir * len)) };
+    }
+  }
+}
+
+function dateSpan(a, b) {
+  const da = parseIso(a), db = parseIso(b);
+  const right = db.toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" });
+  if (a === b) return right;
+  const left = da.toLocaleDateString(undefined, da.getFullYear() === db.getFullYear()
+    ? { day: "numeric", month: "short" } : { day: "numeric", month: "short", year: "numeric" });
+  return `${left} – ${right}`;
+}
+
+function periodLabel(p) {
+  switch (p.kind) {
+    case "all": return "All time";
+    case "day": return parseIso(p.from).toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short", year: "numeric" });
+    case "month": return parseIso(p.from).toLocaleDateString(undefined, { month: "long", year: "numeric" });
+    case "year": return p.from.slice(0, 4);
+    default: return dateSpan(p.from, p.to);
+  }
+}
+
+const PERIOD_PRESETS = [["day", "Today"], ["week", "This week"], ["month", "This month"], ["year", "This year"]];
+
+function periodPickerHtml(p) {
+  const off = p.kind === "all" ? "disabled" : "";
+  return `
+    <div class="period pop-wrap">
+      <button type="button" class="icon-btn" id="p-prev" title="Previous period" aria-label="Previous period" ${off}>‹</button>
+      <button type="button" class="period-btn" id="p-open" aria-haspopup="true" aria-expanded="false">
+        <svg viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="15" rx="2"/><path d="M3.5 10h17M8 3v4M16 3v4"/></svg>
+        <span>${esc(periodLabel(p))}</span></button>
+      <button type="button" class="icon-btn" id="p-next" title="Next period" aria-label="Next period" ${off}>›</button>
+      <div class="popover period-pop" id="p-pop" hidden>
+        ${PERIOD_PRESETS.map(([k, label]) => `
+          <button type="button" class="pop-item ${p.kind === k ? "on" : ""}" data-kind="${k}">
+            <span>${label}</span><span class="hint">${esc(periodLabel(makePeriod(k)))}</span></button>`).join("")}
+        <button type="button" class="pop-item ${p.kind === "range" ? "on" : ""}" data-kind="range"><span>Select range…</span></button>
+        <div class="pop-range" ${p.kind === "range" ? "" : "hidden"}>
+          <div class="row">
+            <div class="field"><label>From</label><input type="date" id="r-from" value="${p.from || isoDate(new Date())}"></div>
+            <div class="field"><label>To</label><input type="date" id="r-to" value="${p.to || isoDate(new Date())}"></div>
+          </div>
+          <button type="button" class="btn primary sm block" id="r-apply">Apply</button>
+        </div>
+        <div class="pop-sep"></div>
+        <button type="button" class="pop-item ${p.kind === "all" ? "on" : ""}" data-kind="all"><span>All time</span></button>
+      </div>
+    </div>`;
+}
+
+/** Render the period control into `slot`; `onChange(period)` fires on every change. */
+function mountPeriodPicker(slot, period, onChange) {
+  slot.innerHTML = periodPickerHtml(period);
+  const set = (p) => { mountPeriodPicker(slot, p, onChange); onChange(p); };
+  const pop = slot.querySelector("#p-pop"), open = slot.querySelector("#p-open");
+  open.addEventListener("click", () => { pop.hidden = !pop.hidden; open.setAttribute("aria-expanded", String(!pop.hidden)); });
+  slot.querySelector("#p-prev").addEventListener("click", () => set(shiftPeriod(period, -1)));
+  slot.querySelector("#p-next").addEventListener("click", () => set(shiftPeriod(period, 1)));
+  pop.querySelectorAll("[data-kind]").forEach((b) => b.addEventListener("click", () => {
+    if (b.dataset.kind === "range") {
+      pop.querySelector(".pop-range").hidden = false;
+      pop.querySelector("#r-from").focus();
+    } else set(makePeriod(b.dataset.kind));
+  }));
+  pop.querySelector("#r-apply").addEventListener("click", () => {
+    let from = pop.querySelector("#r-from").value, to = pop.querySelector("#r-to").value;
+    if (!from || !to) { toast("Choose both dates", true); return; }
+    if (from > to) [from, to] = [to, from];
+    set({ kind: "range", from, to });
+  });
+}
+
+// Close any open popover (period menu, account picker) on an outside click or Escape.
+document.addEventListener("click", (e) => {
+  document.querySelectorAll(".pop-wrap").forEach((w) => {
+    if (w.contains(e.target)) return;
+    w.querySelectorAll(".popover:not([hidden])").forEach((p) => { p.hidden = true; });
+    w.querySelectorAll("[aria-expanded=true]").forEach((b) => b.setAttribute("aria-expanded", "false"));
+  });
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "Escape") return;
+  const open = document.querySelector(".pop-wrap .popover:not([hidden])");
+  if (!open) return;
+  e.preventDefault(); // keep an enclosing dialog open
+  open.hidden = true;
+  const trigger = open.closest(".pop-wrap").querySelector("[aria-expanded]");
+  if (trigger) { trigger.setAttribute("aria-expanded", "false"); trigger.focus(); }
+}, true);
+
+/* ----------------------------------------------------------- exchange rates (client side) */
+
+/** Rate from the Settings table (direct, or inverse of the opposite pair); null if none. */
+function findRate(from, to) {
+  if (from === to) return 1;
+  const direct = state.rates.find((r) => r.from_currency === from && r.to_currency === to);
+  if (direct) return direct.rate;
+  const inverse = state.rates.find((r) => r.from_currency === to && r.to_currency === from);
+  return inverse ? 1 / inverse.rate : null;
+}
+function convertMinor(minor, from, to, rate) {
+  return Math.round((minor / 10 ** decimals(from)) * rate * 10 ** decimals(to));
+}
+function fmtRate(r) { return String(Number(r.toPrecision(6))); }
+
+/* ----------------------------------------------------------- account picker */
+
+/** Readable text colour (dark or white) on a solid background colour. */
+function textOn(hex) {
+  const n = parseInt(hex.slice(1), 16);
+  const yiq = ((n >> 16) * 299 + ((n >> 8) & 255) * 587 + (n & 255) * 114) / 1000;
+  return yiq >= 165 ? "#111827" : "#ffffff";
+}
+
+function accountPickerHtml(selected) {
+  return `
+    <div class="acc-picker pop-wrap">
+      <input type="hidden" name="account_id" value="${selected.id}">
+      <button type="button" class="acc-picker-btn" aria-haspopup="listbox" aria-expanded="false"></button>
+      <div class="popover acc-menu" role="listbox" hidden>
+        ${activeAccounts().map((a) => `
+          <button type="button" role="option" class="acc-opt ${a.id === selected.id ? "on" : ""}" data-id="${a.id}">
+            ${accIcon(a, "sm")}<span class="grow">${esc(a.name)}</span><span class="bal">${fmt(a.balance, a.currency)}</span></button>`).join("")}
+      </div>
+    </div>`;
+}
+
+/** Colour-coded account dropdown: the field takes the account's colour, with its icon. */
+function bindAccountPicker(root, onChange) {
+  const wrap = root.querySelector(".acc-picker");
+  const btn = wrap.querySelector(".acc-picker-btn"), menu = wrap.querySelector(".acc-menu");
+  const input = wrap.querySelector("input");
+  const paint = (a) => {
+    btn.style.setProperty("--acc", a.color);
+    btn.style.setProperty("--acc-fg", textOn(a.color));
+    btn.innerHTML = `${accIcon(a, "sm")}<span class="grow">${esc(a.name)}</span><span class="cur">${a.currency}</span>
+      <svg class="chev" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>`;
+  };
+  const toggle = (open) => {
+    menu.hidden = !open;
+    btn.setAttribute("aria-expanded", String(open));
+    if (open) (menu.querySelector(".on") || menu.querySelector(".acc-opt")).focus();
+  };
+  btn.addEventListener("click", () => toggle(menu.hidden));
+  btn.addEventListener("keydown", (e) => { if (e.key === "ArrowDown") { e.preventDefault(); toggle(true); } });
+  menu.addEventListener("keydown", (e) => {
+    const items = [...menu.querySelectorAll(".acc-opt")];
+    const i = items.indexOf(document.activeElement);
+    if (e.key === "ArrowDown") { e.preventDefault(); items[Math.min(i + 1, items.length - 1)].focus(); }
+    if (e.key === "ArrowUp") { e.preventDefault(); items[Math.max(i - 1, 0)].focus(); }
+  });
+  menu.querySelectorAll(".acc-opt").forEach((o) => o.addEventListener("click", () => {
+    const a = state.accounts.find((x) => x.id === Number(o.dataset.id));
+    input.value = a.id;
+    menu.querySelectorAll(".acc-opt").forEach((x) => x.classList.toggle("on", x === o));
+    paint(a);
+    toggle(false);
+    btn.focus();
+    if (onChange) onChange(a);
+  }));
+  paint(state.accounts.find((x) => x.id === Number(input.value)));
+}
+
+/* ----------------------------------------------------------- transaction form */
+
+/** Transaction form fields used by quick-add and the edit modal. */
 function txFields(tx) {
-  const acc = state.accounts.find((a) => a.id === Number(tx.account_id)) || state.accounts[0];
+  const active = activeAccounts();
+  const acc = active.find((a) => a.id === Number(tx.account_id)) || active[0];
+  const cur = tx.currency || acc.currency;
+  const foreign = tx.currency && tx.currency !== tx.account_currency;
   return `
     <div class="field">${typeSeg("type", tx.type)}</div>
     <div class="row">
-      <div class="field"><label>Amount</label>
-        <input class="amount" name="amount" inputmode="decimal" placeholder="0.00" value="${tx.amount != null ? toInput(tx.amount, acc.currency) : ""}" required autocomplete="off"></div>
+      <div class="field" style="flex:1.35"><label>Amount</label>
+        <div class="input-group">
+          <input class="amount" name="amount" inputmode="decimal" placeholder="0.00" autocomplete="off"
+                 value="${tx.amount != null ? toInput(tx.amount, cur) : ""}">
+          <select name="currency" title="Currency of the transaction" aria-label="Transaction currency">${currencyOptions(cur)}</select>
+        </div></div>
       <div class="field"><label>Date</label><input type="date" name="date" value="${tx.date}" required></div>
     </div>
-    <div class="field"><label>Account</label><select name="account_id">${accountOptions(acc.id)}</select></div>
+    <div class="field"><label>Account</label>${accountPickerHtml(acc)}</div>
+    <div class="fx" hidden>
+      <div class="field"><label>Charged to account</label>
+        <div class="input-group">
+          <input class="amount" name="account_amount" inputmode="decimal" placeholder="0.00" autocomplete="off"
+                 value="${foreign ? toInput(tx.account_amount, tx.account_currency) : ""}">
+          <span class="suffix" data-acc-cur>${acc.currency}</span>
+        </div></div>
+      <div class="fx-rate"></div>
+    </div>
     <div class="field"><label>Category</label><select name="category_id">${categoryOptions(tx.type, tx.category_id)}</select></div>
     <div class="field"><label>Note <span class="muted">(optional)</span></label><input name="note" maxlength="500" value="${esc(tx.note || "")}" autocomplete="off"></div>`;
 }
-function bindTxFields(root, onType) {
+
+/**
+ * Wire a transaction form. When the transaction currency differs from the account's, a
+ * second amount (charged to the account) appears. Whichever of the two amounts the user
+ * has not typed yet is recalculated from the other using the Settings rate table.
+ * Returns { reset } for the quick-add form.
+ */
+function bindTxForm(root, tx, { onType } = {}) {
+  const field = (n) => root.querySelector(`[name=${n}]`);
+  const startsForeign = !!tx.currency && tx.currency !== tx.account_currency;
+  const st = {
+    amountEdited: tx.amount != null,   // an existing transaction's values count as typed
+    accountEdited: startsForeign,
+    followAccount: !startsForeign,     // keep the currency equal to the account's until changed
+  };
+  const account = () => state.accounts.find((a) => a.id === Number(field("account_id").value));
+  const currency = () => field("currency").value;
+  const isForeign = () => currency() !== account().currency;
+  const rateBox = root.querySelector(".fx-rate");
+
+  function recalc() {
+    if (!isForeign()) return;
+    const acc = account().currency, cur = currency();
+    if (!st.amountEdited && !st.accountEdited) {
+      field("amount").value = "";
+      field("account_amount").value = "";
+    }
+    const rate = findRate(cur, acc);
+    if (rate != null && st.amountEdited && !st.accountEdited) {
+      const v = parseAmount(field("amount").value, cur);
+      field("account_amount").value = v ? toInput(convertMinor(v, cur, acc, rate), acc) : "";
+    } else if (rate != null && st.accountEdited && !st.amountEdited) {
+      const v = parseAmount(field("account_amount").value, acc);
+      field("amount").value = v ? toInput(convertMinor(v, acc, cur, 1 / rate), cur) : "";
+    }
+    showRate();
+  }
+
+  function showRate() {
+    const acc = account().currency, cur = currency();
+    const a = parseAmount(field("amount").value, cur);
+    const b = parseAmount(field("account_amount").value, acc);
+    const table = findRate(cur, acc);
+    if (a > 0 && b > 0) {
+      const implied = (b / 10 ** decimals(acc)) / (a / 10 ** decimals(cur));
+      const differs = table != null && Math.abs(implied / table - 1) > 0.0005;
+      rateBox.innerHTML = `Exchange rate <strong>1 ${cur} = ${fmtRate(implied)} ${acc}</strong>` +
+        (differs ? ` <span class="muted">· Settings rate ${fmtRate(table)}</span>` : "");
+      rateBox.className = "fx-rate";
+    } else if (table == null) {
+      rateBox.textContent = `No ${cur}/${acc} rate in Settings: enter both amounts.`;
+      rateBox.className = "fx-rate warn";
+    } else {
+      rateBox.innerHTML = `Settings rate <strong>1 ${cur} = ${fmtRate(table)} ${acc}</strong>`;
+      rateBox.className = "fx-rate";
+    }
+  }
+
+  function layout() {
+    root.querySelector("[data-acc-cur]").textContent = account().currency;
+    const foreign = isForeign();
+    root.querySelector(".fx").hidden = !foreign;
+    if (!foreign) { field("account_amount").value = ""; st.accountEdited = false; }
+    recalc();
+  }
+
   bindSeg(root, "type", (v) => {
-    root.querySelector("[name=category_id]").innerHTML = categoryOptions(v);
+    field("category_id").innerHTML = categoryOptions(v);
     if (onType) onType(v);
   });
+  bindAccountPicker(root, (a) => {
+    if (st.followAccount) field("currency").value = a.currency;
+    layout();
+  });
+  field("currency").addEventListener("change", () => {
+    st.followAccount = currency() === account().currency;
+    layout();
+  });
+  field("amount").addEventListener("input", () => { st.amountEdited = field("amount").value.trim() !== ""; recalc(); });
+  field("account_amount").addEventListener("input", () => { st.accountEdited = field("account_amount").value.trim() !== ""; recalc(); });
+  layout();
+
+  return {
+    reset() {
+      field("amount").value = "";
+      field("account_amount").value = "";
+      field("note").value = "";
+      st.amountEdited = st.accountEdited = false;
+      layout();
+    },
+  };
 }
+
 function readTxFields(root) {
   const f = (n) => root.querySelector(`[name=${n}]`).value;
-  const account = state.accounts.find((a) => a.id === Number(f("account_id")));
+  const account = activeAccounts().find((a) => a.id === Number(f("account_id")));
   if (!account) throw new Error("Choose an account");
-  const amount = parseAmount(f("amount"), account.currency);
-  if (amount === null) throw new Error(`Enter a valid amount (up to ${decimals(account.currency)} decimals)`);
+  const currency = f("currency");
+  const amount = parseAmount(f("amount"), currency);
+  if (amount === null) throw new Error(`Enter a valid amount (up to ${decimals(currency)} decimals)`);
   if (amount <= 0) throw new Error("Amount must be greater than zero");
+  const body = { amount, currency };
+  if (currency !== account.currency) {
+    const accountAmount = parseAmount(f("account_amount"), account.currency);
+    if (!(accountAmount > 0)) throw new Error(`Enter the amount charged to the account in ${account.currency}`);
+    body.account_amount = accountAmount;
+  }
   if (!f("category_id")) throw new Error("Choose a category");
   if (!f("date")) throw new Error("Enter a date");
   return {
-    type: segValue(root, "type"), amount, date: f("date"),
+    ...body, type: segValue(root, "type"), date: f("date"),
     account_id: account.id, category_id: Number(f("category_id")), note: f("note") || null,
   };
 }
@@ -263,10 +582,10 @@ function readTxFields(root) {
    ====================================================================== */
 
 async function renderTransactions() {
-  if (!state.accounts.length) {
+  if (!activeAccounts().length) {
     $view.innerHTML = `
       <div class="page-head"><div><h1>Transactions</h1></div></div>
-      <div class="card empty"><strong>No accounts yet</strong>Create an account first, then you can record transactions.
+      <div class="card empty"><strong>No active accounts</strong>Create an account (or restore an archived one) first, then you can record transactions.
       <div class="mt"><a class="btn primary" href="#accounts">Go to Accounts</a></div></div>`;
     return;
   }
@@ -282,19 +601,19 @@ async function renderTransactions() {
         <p class="form-error" id="qa-error"></p>
         <button class="btn primary block" type="submit">Add transaction</button>
       </form>
-      <div class="card flush">
+      <div class="card flush tx-card">
         <div class="filters">
-          <div class="field"><label>Month</label><input type="month" id="f-month" value="${f.month}"></div>
+          <div class="field period-field"><label>Period</label><div id="period-slot"></div></div>
           <div class="field"><label>Account</label><select id="f-account">${accountOptions(f.account_id, { all: true })}</select></div>
           <div class="field"><label>Category</label><select id="f-category">${categoryOptions(null, f.category_id, { all: true })}</select></div>
-          <button class="btn ghost" id="f-clear" type="button">Clear</button>
+          <button class="btn ghost" id="f-clear" type="button" title="Clear account and category filters">Clear</button>
         </div>
         <div id="tx-list"></div>
       </div>
     </div>`;
 
   const qa = document.getElementById("quick-add");
-  bindTxFields(qa, (v) => (state.quickType = v));
+  const quick = bindTxForm(qa, {}, { onType: (v) => (state.quickType = v) });
   qa.addEventListener("submit", async (e) => {
     e.preventDefault();
     const err = document.getElementById("qa-error");
@@ -303,8 +622,7 @@ async function renderTransactions() {
       const body = readTxFields(qa);
       await api("POST", "/transactions", body);
       localStorage.setItem("lastAccount", body.account_id);
-      qa.querySelector("[name=amount]").value = "";
-      qa.querySelector("[name=note]").value = "";
+      quick.reset();
       qa.querySelector("[name=amount]").focus();
       toast("Transaction added");
       state.accounts = await api("GET", "/accounts");
@@ -312,15 +630,14 @@ async function renderTransactions() {
     } catch (ex) { err.textContent = ex.message; }
   });
 
+  mountPeriodPicker(document.getElementById("period-slot"), f.period, (p) => { f.period = p; refreshTxList(); });
   const onFilter = () => {
-    f.month = document.getElementById("f-month").value;
     f.account_id = document.getElementById("f-account").value;
     f.category_id = document.getElementById("f-category").value;
     refreshTxList();
   };
-  ["f-month", "f-account", "f-category"].forEach((id) => document.getElementById(id).addEventListener("change", onFilter));
+  ["f-account", "f-category"].forEach((id) => document.getElementById(id).addEventListener("change", onFilter));
   document.getElementById("f-clear").addEventListener("click", () => {
-    document.getElementById("f-month").value = "";
     document.getElementById("f-account").value = "";
     document.getElementById("f-category").value = "";
     onFilter();
@@ -329,40 +646,48 @@ async function renderTransactions() {
   await refreshTxList();
 }
 
+let txRequest = 0;
 async function refreshTxList() {
   const f = state.txFilter;
   const qs = new URLSearchParams();
-  if (f.month) qs.set("month", f.month);
+  if (f.period.from) qs.set("date_from", f.period.from);
+  if (f.period.to) qs.set("date_to", f.period.to);
   if (f.account_id) qs.set("account_id", f.account_id);
   if (f.category_id) qs.set("category_id", f.category_id);
+  const req = ++txRequest; // ignore responses that arrive after a newer request (fast arrow clicks)
   const txs = await api("GET", "/transactions?" + qs);
   const box = document.getElementById("tx-list");
-  if (!box) return;
+  if (!box || req !== txRequest) return;
   if (!txs.length) {
-    box.innerHTML = `<div class="empty"><strong>No transactions</strong>Nothing matches these filters${f.month ? " for " + monthLabel(f.month) : ""}.</div>`;
+    box.innerHTML = `<div class="empty"><strong>No transactions</strong>Nothing matches these filters${f.period.kind === "all" ? "" : " for " + esc(periodLabel(f.period))}.</div>`;
     return;
   }
-  // Per-currency totals of the visible list.
+  // Net of the visible list, per account currency (what actually moved on the accounts).
   const totals = {};
   for (const t of txs) {
-    totals[t.currency] ??= 0;
-    totals[t.currency] += t.type === "income" ? t.amount : -t.amount;
+    totals[t.account_currency] = (totals[t.account_currency] || 0) + (t.type === "income" ? t.account_amount : -t.account_amount);
   }
   box.innerHTML = `
     <div class="table-wrap"><table>
       <thead><tr><th>Date</th><th>Category</th><th>Account</th><th class="num">Amount</th><th></th></tr></thead>
-      <tbody>${txs.map((t) => `
+      <tbody>${txs.map((t) => {
+        const sign = t.type === "income" ? "+" : "−";
+        const foreign = t.currency !== t.account_currency;
+        return `
         <tr>
           <td class="date">${fmtDate(t.date)}</td>
           <td><span class="chip"><span class="dot" style="background:${t.category_color}"></span>${esc(t.category_name)}</span>
               ${t.note ? `<div class="note">${esc(t.note)}</div>` : ""}</td>
-          <td>${esc(t.account_name)}</td>
-          <td class="num ${t.type === "income" ? "pos" : "neg"}">${t.type === "income" ? "+" : "−"}${fmt(t.amount, t.currency)}</td>
-          <td class="actions">
-            <button class="link-btn" data-edit="${t.id}">Edit</button>
-            <button class="link-btn del" data-del="${t.id}">Delete</button>
+          <td><span class="acc-cell">${accIcon({ color: t.account_color, icon: t.account_icon }, "sm")}${esc(t.account_name)}</span></td>
+          <td class="num ${t.type === "income" ? "pos" : "neg"}">${sign}${fmt(t.amount, t.currency)}
+            ${foreign ? `<div class="fx-sub" title="Charged to the account">${sign}${fmt(t.account_amount, t.account_currency)}</div>` : ""}</td>
+          <td class="actions">${t.account_archived
+            ? `<span class="badge" title="Restore the account to change its transactions">archived</span>`
+            : `<button class="link-btn" data-edit="${t.id}">Edit</button>
+            <button class="link-btn del" data-del="${t.id}">Delete</button>`}
           </td>
-        </tr>`).join("")}
+        </tr>`;
+      }).join("")}
       </tbody>
       <tfoot><tr><td colspan="3" class="muted">${txs.length} transaction${txs.length === 1 ? "" : "s"} · net</td>
         <td class="num">${Object.entries(totals).map(([c, v]) => `<div class="${v >= 0 ? "pos" : "neg"}">${fmt(v, c, { sign: true })}</div>`).join("")}</td><td></td></tr></tfoot>
@@ -387,7 +712,7 @@ function editTransaction(tx) {
   modal.open({
     title: "Edit transaction",
     body: txFields(tx),
-    onOpen: (form) => bindTxFields(form),
+    onOpen: (form) => bindTxForm(form, tx),
     onSubmit: async (form) => {
       await api("PUT", `/transactions/${tx.id}`, readTxFields(form));
       toast("Transaction updated");
@@ -401,40 +726,110 @@ function editTransaction(tx) {
    Accounts
    ====================================================================== */
 
-function renderAccounts() {
+const ACCOUNT_ICONS = {
+  wallet: `<path d="M3 7h15a3 3 0 0 1 3 3v7a3 3 0 0 1-3 3H6a3 3 0 0 1-3-3V7z"/><path d="M3 7l12-4v4"/><circle cx="16.5" cy="13.5" r="1.2"/>`,
+  bank: `<path d="M3 10l9-6 9 6"/><path d="M5 10v8M9.5 10v8M14.5 10v8M19 10v8"/><path d="M3 21h18"/>`,
+  card: `<rect x="2.5" y="5" width="19" height="14" rx="2.5"/><path d="M2.5 10h19M6.5 15h4"/>`,
+  cash: `<rect x="2.5" y="6" width="19" height="12" rx="2"/><circle cx="12" cy="12" r="2.8"/><path d="M6 9.5v.01M18 14.5v.01"/>`,
+  piggy: `<path d="M5 11a7 6 0 0 1 12-3l3-1v4l-1 1a7 6 0 0 1-3 5v3h-3v-2h-4v2H6v-3.5A6 6 0 0 1 5 11z"/><path d="M15 10.5v.01"/>`,
+  chart: `<path d="M4 19V5M4 19h16"/><path d="M7 15l4-4 3 3 5-6"/>`,
+  home: `<path d="M3 11l9-7 9 7"/><path d="M5 10v10h14V10"/><path d="M10 20v-6h4v6"/>`,
+  car: `<path d="M4 16v-4l2.5-5h11l2.5 5v4z"/><path d="M4 12h16"/><circle cx="8" cy="17" r="2"/><circle cx="16" cy="17" r="2"/>`,
+  plane: `<path d="M2 13l20-8-6 15-3-6-11-1z"/><path d="M13 14l9-9"/>`,
+  gift: `<rect x="3" y="8" width="18" height="4" rx="1"/><path d="M5 12v8h14v-8M12 8v12"/><path d="M12 8c-2-4-6-4-6-1.5S9 8 12 8c3 0 6 0 6-1.5S14 4 12 8z"/>`,
+  briefcase: `<rect x="3" y="7" width="18" height="13" rx="2"/><path d="M9 7V5a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v2M3 13h18"/>`,
+  coins: `<ellipse cx="9" cy="7" rx="6" ry="3"/><path d="M3 7v5c0 1.7 2.7 3 6 3s6-1.3 6-3V7"/><path d="M9 15v2c0 1.7 2.7 3 6 3s6-1.3 6-3v-5c0-1.6-2.4-2.9-5.5-3"/>`,
+  globe: `<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3.5 3 14.5 0 18M12 3c-3 3.5-3 14.5 0 18"/>`,
+  heart: `<path d="M12 20s-8-5-8-11a4.5 4.5 0 0 1 8-2.8A4.5 4.5 0 0 1 20 9c0 6-8 11-8 11z"/>`,
+};
+const ACCOUNT_COLORS = ["#6366f1", "#0ea5e9", "#14b8a6", "#22c55e", "#eab308", "#f97316", "#ef4444", "#ec4899", "#a855f7", "#64748b"];
+
+function accIcon(a, size = "") {
+  return `<span class="acc-icon ${size}" style="--acc:${a.color}"><svg viewBox="0 0 24 24">${ACCOUNT_ICONS[a.icon] || ACCOUNT_ICONS.wallet}</svg></span>`;
+}
+
+const ACCOUNT_GROUPS = [
+  { key: "regular", title: "Accounts", match: (a) => !a.archived && a.kind === "regular", empty: "No everyday accounts yet." },
+  { key: "savings", title: "Savings", match: (a) => !a.archived && a.kind === "savings", empty: "No savings accounts yet." },
+  { key: "archived", title: "Archived", match: (a) => a.archived, empty: "Nothing archived." },
+];
+
+function foldState() {
+  try { return { archived: true, ...JSON.parse(localStorage.getItem("accountFolds") || "{}") }; }
+  catch { return { archived: true }; }
+}
+
+function currencyTotals(accounts) {
   const totals = {};
-  for (const a of state.accounts) totals[a.currency] = (totals[a.currency] || 0) + a.balance;
+  for (const a of accounts) totals[a.currency] = (totals[a.currency] || 0) + a.balance;
+  return Object.entries(totals).map(([c, v]) => `<span class="${v < 0 ? "neg" : ""}">${fmt(v, c)}</span>`).join(" · ");
+}
+
+function accountCard(a) {
+  const year = new Date().getFullYear();
+  const n = a.transactions_this_year;
+  return `
+    <div class="card acc-card ${a.archived ? "archived" : ""}" style="--acc:${a.color}">
+      <div class="name">${accIcon(a)}<span class="grow">${esc(a.name)}</span><span class="badge">${a.currency}</span></div>
+      <div class="balance ${a.balance < 0 ? "neg" : ""}">${fmt(a.balance, a.currency)}</div>
+      <div class="meta">${n} transaction${n === 1 ? "" : "s"} in ${year}</div>
+      <div class="acts">
+        <a class="link-btn" href="#transactions" data-view="${a.id}">Transactions</a>
+        <button class="link-btn" data-edit="${a.id}">Edit</button>
+        ${a.archived
+          ? `<button class="link-btn" data-unarchive="${a.id}">Restore</button>`
+          : `<button class="link-btn" data-archive="${a.id}">Archive</button>`}
+        ${a.transaction_count === 0 ? `<button class="link-btn del" data-delete="${a.id}">Delete</button>` : ""}
+      </div>
+    </div>`;
+}
+
+function renderAccounts() {
+  const folds = foldState();
+  const active = state.accounts.filter((a) => !a.archived);
   $view.innerHTML = `
     <div class="page-head">
-      <div><h1>Accounts</h1><p>${state.accounts.length ? "Totals: " + Object.entries(totals).map(([c, v]) => `<strong>${fmt(v, c)}</strong>`).join(" · ") : "Where your money lives."}</p></div>
+      <div><h1>Accounts</h1><p>${active.length ? "Total: " + currencyTotals(active) : "Where your money lives."}</p></div>
       <button class="btn primary" id="add-account">+ New account</button>
     </div>
-    ${state.accounts.length ? `<div class="grid cols-3">${state.accounts.map((a) => `
-      <div class="card acc-card">
-        <div class="name">${esc(a.name)} <span class="badge">${a.currency}</span></div>
-        <div class="balance ${a.balance < 0 ? "neg" : ""}">${fmt(a.balance, a.currency)}</div>
-        <div class="meta">Starting balance ${fmt(a.starting_balance, a.currency)} · ${a.transaction_count} transaction${a.transaction_count === 1 ? "" : "s"}</div>
-        <div class="acts">
-          <a class="link-btn" href="#transactions" data-view="${a.id}">View transactions</a>
-          <button class="link-btn" data-edit="${a.id}">Edit</button>
-          <button class="link-btn del" data-del="${a.id}">Delete</button>
+    ${ACCOUNT_GROUPS.map((g) => {
+      const list = state.accounts.filter(g.match);
+      const folded = !!folds[g.key];
+      return `
+      <section class="acc-group ${folded ? "folded" : ""}" data-group="${g.key}">
+        <button class="group-head" type="button" aria-expanded="${!folded}">
+          <svg class="chev" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg>
+          <span class="title">${g.title}</span><span class="count">${list.length}</span>
+          <span class="totals">${list.length && g.key !== "archived" ? currencyTotals(list) : ""}</span>
+        </button>
+        <div class="group-body">
+          ${list.length ? `<div class="grid cols-3">${list.map(accountCard).join("")}</div>` : `<div class="muted group-empty">${g.empty}</div>`}
         </div>
-      </div>`).join("")}</div>`
-      : `<div class="card empty"><strong>No accounts yet</strong>Add your first account, e.g. a current account in EUR or cash in PLN.</div>`}`;
+      </section>`;
+    }).join("")}`;
 
   document.getElementById("add-account").addEventListener("click", () => accountModal());
-  $view.querySelectorAll("[data-view]").forEach((b) => b.addEventListener("click", () => {
-    state.txFilter = { account_id: b.dataset.view, category_id: "", month: "" };
+  $view.querySelectorAll(".group-head").forEach((h) => h.addEventListener("click", () => {
+    const sec = h.closest(".acc-group");
+    const folded = sec.classList.toggle("folded");
+    h.setAttribute("aria-expanded", String(!folded));
+    localStorage.setItem("accountFolds", JSON.stringify({ ...foldState(), [sec.dataset.group]: folded }));
   }));
-  $view.querySelectorAll("[data-edit]").forEach((b) => b.addEventListener("click", () =>
-    accountModal(state.accounts.find((a) => a.id === Number(b.dataset.edit)))));
-  $view.querySelectorAll("[data-del]").forEach((b) => b.addEventListener("click", async () => {
-    const a = state.accounts.find((x) => x.id === Number(b.dataset.del));
-    if (a.transaction_count > 0) {
-      toast(`“${a.name}” has ${a.transaction_count} transaction(s); delete them first.`, true);
-      return;
-    }
-    if (!(await confirmDialog("Delete account?", `Delete “${a.name}”? This cannot be undone.`))) return;
+  const byId = (id) => state.accounts.find((a) => a.id === Number(id));
+  $view.querySelectorAll("[data-view]").forEach((b) => b.addEventListener("click", () => {
+    state.txFilter = { account_id: b.dataset.view, category_id: "", period: makePeriod("all") };
+  }));
+  $view.querySelectorAll("[data-edit]").forEach((b) => b.addEventListener("click", () => accountModal(byId(b.dataset.edit))));
+  $view.querySelectorAll("[data-archive]").forEach((b) => b.addEventListener("click", async () => {
+    const a = byId(b.dataset.archive);
+    if (!(await confirmDialog("Archive account?",
+      `“${a.name}” moves to Archived. Its history stays in reports, but no transactions can be added, edited or removed until you restore it.`,
+      "Archive"))) return;
+    setArchived(a, true);
+  }));
+  $view.querySelectorAll("[data-delete]").forEach((b) => b.addEventListener("click", async () => {
+    const a = byId(b.dataset.delete);
+    if (!(await confirmDialog("Delete account?", `Delete “${a.name}”? It has no transactions. This cannot be undone.`))) return;
     try {
       await api("DELETE", `/accounts/${a.id}`);
       state.accounts = await api("GET", "/accounts");
@@ -442,26 +837,82 @@ function renderAccounts() {
       renderAccounts();
     } catch (ex) { toast(ex.message, true); }
   }));
+  $view.querySelectorAll("[data-unarchive]").forEach((b) => b.addEventListener("click", () => setArchived(byId(b.dataset.unarchive), false)));
+}
+
+async function setArchived(a, archived) {
+  try {
+    await api("PUT", `/accounts/${a.id}/archived`, { archived });
+    state.accounts = await api("GET", "/accounts");
+    toast(archived ? `“${a.name}” archived` : `“${a.name}” restored`);
+    renderAccounts();
+  } catch (ex) { toast(ex.message, true); }
 }
 
 function accountModal(acc) {
   const editing = !!acc;
   const locked = editing && acc.transaction_count > 0;
   const cur = acc ? acc.currency : state.settings.base_currency;
+  const color = acc?.color || ACCOUNT_COLORS[state.accounts.length % ACCOUNT_COLORS.length];
+  const icon = acc?.icon || "wallet";
+  const kind = acc?.kind || "regular";
+  const balanceText = acc ? toInput(acc.balance, acc.currency) : "0";
   modal.open({
     title: editing ? "Edit account" : "New account",
     body: `
+      <div class="acc-preview">${accIcon({ color, icon }, "lg")}<div><strong id="pv-name">${esc(acc?.name || "New account")}</strong>
+        <div class="muted" style="font-size:13px">${kind === "savings" ? "Savings" : "Account"}</div></div></div>
       <div class="field"><label>Name</label><input name="name" maxlength="100" value="${esc(acc?.name || "")}" required></div>
+      <div class="field"><label>Group</label>
+        <div class="seg" data-seg="kind">
+          <button type="button" data-v="regular" class="${kind === "regular" ? "on" : ""}">Accounts</button>
+          <button type="button" data-v="savings" class="${kind === "savings" ? "on" : ""}">Savings</button>
+        </div></div>
       <div class="row">
         <div class="field"><label>Currency</label><select name="currency" ${locked ? "disabled" : ""}>${currencyOptions(cur)}</select></div>
-        <div class="field"><label>Starting balance</label><input class="amount" name="start" inputmode="decimal" value="${acc ? toInput(acc.starting_balance, acc.currency) : "0"}"></div>
+        <div class="field"><label>${editing ? "Current balance" : "Opening balance"}</label>
+          <input class="amount" name="balance" inputmode="decimal" value="${balanceText}"></div>
       </div>
-      ${locked ? `<p class="muted" style="font-size:13px;margin:0">Currency can't be changed once the account has transactions.</p>` : ""}`,
+      ${editing ? `<p class="muted hint-line">Change the balance to adjust it manually. Transactions keep updating it afterwards.${locked ? " Currency can't change once the account has transactions." : ""}</p>` : ""}
+      <div class="field"><label>Colour</label>
+        <div class="swatches">${ACCOUNT_COLORS.map((c) => `<button type="button" class="swatch ${c === color ? "on" : ""}" data-color="${c}" style="--sw:${c}" aria-label="${c}"></button>`).join("")}
+          <label class="swatch custom" title="Custom colour"><input type="color" name="color" value="${color}"></label></div></div>
+      <div class="field"><label>Icon</label>
+        <div class="icon-grid">${Object.entries(ACCOUNT_ICONS).map(([k, path]) =>
+          `<button type="button" class="icon-opt ${k === icon ? "on" : ""}" data-icon="${k}" title="${k}"><svg viewBox="0 0 24 24">${path}</svg></button>`).join("")}</div></div>`,
+    onOpen: (form) => {
+      const st = { color, icon, kind };
+      const preview = () => {
+        form.querySelector(".acc-preview .acc-icon").outerHTML = accIcon(st, "lg");
+        form.querySelector(".acc-preview .muted").textContent = st.kind === "savings" ? "Savings" : "Account";
+        form.querySelectorAll(".swatch[data-color]").forEach((s) => s.classList.toggle("on", s.dataset.color === st.color));
+        form.querySelectorAll(".icon-opt").forEach((b) => b.classList.toggle("on", b.dataset.icon === st.icon));
+        form.querySelector(".icon-grid").style.setProperty("--acc", st.color);
+      };
+      form._acc = st;
+      bindSeg(form, "kind", (v) => { st.kind = v; preview(); });
+      form.querySelectorAll(".swatch[data-color]").forEach((s) => s.addEventListener("click", () => {
+        st.color = s.dataset.color; form.querySelector("[name=color]").value = st.color; preview();
+      }));
+      form.querySelector("[name=color]").addEventListener("input", (e) => { st.color = e.target.value; preview(); });
+      form.querySelectorAll(".icon-opt").forEach((b) => b.addEventListener("click", () => { st.icon = b.dataset.icon; preview(); }));
+      form.querySelector("[name=name]").addEventListener("input", (e) => {
+        form.querySelector("#pv-name").textContent = e.target.value || "New account";
+      });
+      preview();
+    },
     onSubmit: async (form) => {
+      const st = form._acc;
       const currency = form.querySelector("[name=currency]").value;
-      const start = parseAmount(form.querySelector("[name=start]").value || "0", currency, { allowNegative: true });
-      if (start === null) throw new Error("Enter a valid starting balance");
-      const body = { name: form.querySelector("[name=name]").value, currency, starting_balance: start };
+      const balText = form.querySelector("[name=balance]").value || "0";
+      const body = { name: form.querySelector("[name=name]").value, currency, kind: st.kind, color: st.color, icon: st.icon };
+      // Only send the balance when it was actually changed, so editing name/colour
+      // never overwrites transactions recorded in the meantime.
+      if (!editing || balText.trim() !== balanceText) {
+        const balance = parseAmount(balText, currency, { allowNegative: true });
+        if (balance === null) throw new Error("Enter a valid balance");
+        body.balance = balance;
+      }
       if (editing) await api("PUT", `/accounts/${acc.id}`, body);
       else await api("POST", "/accounts", body);
       state.accounts = await api("GET", "/accounts");
@@ -665,6 +1116,7 @@ function trendChart(trend, cur, selected) {
 
 async function renderSettings() {
   const rates = await api("GET", "/rates");
+  state.rates = rates; // also used to pre-fill foreign-currency transactions
   const base = state.settings.base_currency;
   const used = [...new Set(state.accounts.map((a) => a.currency))].sort();
   const hasRate = (c) => c === base || rates.some((r) => (r.from_currency === c && r.to_currency === base) || (r.from_currency === base && r.to_currency === c));
@@ -696,14 +1148,20 @@ async function renderSettings() {
             <button class="btn primary" id="save-base" style="flex:0 0 auto">Save</button></div>
         </div>
         <div class="card">
-          <div style="display:flex;justify-content:space-between;align-items:center"><h2 style="margin:0">Exchange rates</h2>
+          <div style="display:flex;justify-content:space-between;align-items:center"><h2 style="margin:0">Currency pair rates</h2>
             <button class="btn ghost sm" id="add-rate">+ Add rate</button></div>
-          <p class="muted" style="margin:6px 0 10px;font-size:13.5px">Entered manually. A rate A → B is also used in reverse (B → A) when needed.</p>
+          <p class="muted" style="margin:6px 0 10px;font-size:13.5px">Entered manually. Used to convert the summary to ${base} and to pre-fill the
+            second amount of foreign-currency transactions. Each pair also works in reverse.</p>
           ${missing.length ? `<div class="warning" style="margin:0 0 10px;padding:10px 14px">${ICONS.warn}<div>No rate to ${base} for: <strong>${missing.join(", ")}</strong>.</div></div>` : ""}
-          <div class="list">${rates.length ? rates.map((r) => `
-            <div class="li"><span class="grow" style="font-family:var(--mono)">1 ${r.from_currency} = ${r.rate} ${r.to_currency}</span>
-              <button class="link-btn" data-redit="${r.id}">Edit</button><button class="link-btn del" data-rdel="${r.id}">Delete</button></div>`).join("")
-            : `<div class="muted" style="padding:8px 0">No exchange rates yet.</div>`}</div>
+          ${rates.length ? `<div class="table-wrap rates-table"><table>
+            <thead><tr><th>Pair</th><th class="num">Rate</th><th class="num">Inverse</th><th></th></tr></thead>
+            <tbody>${rates.map((r) => `<tr>
+              <td><span class="badge">${r.from_currency}</span> → <span class="badge">${r.to_currency}</span></td>
+              <td class="num">${fmtRate(r.rate)}</td>
+              <td class="num muted">${fmtRate(1 / r.rate)}</td>
+              <td class="actions"><button class="link-btn" data-redit="${r.id}">Edit</button><button class="link-btn del" data-rdel="${r.id}">Delete</button></td>
+            </tr>`).join("")}</tbody></table></div>`
+            : `<div class="muted" style="padding:8px 0">No exchange rates yet.</div>`}
         </div>
         <div class="card">
           <h2>Backup</h2>
@@ -803,10 +1261,10 @@ function rateModal(rate, suggestedFrom) {
    Router & boot
    ====================================================================== */
 
-const ROUTES = { transactions: renderTransactions, accounts: renderAccounts, summary: renderSummary, settings: renderSettings };
+const ROUTES = { accounts: renderAccounts, transactions: renderTransactions, summary: renderSummary, settings: renderSettings };
 
 async function route() {
-  const tab = location.hash.slice(1) in ROUTES ? location.hash.slice(1) : "transactions";
+  const tab = location.hash.slice(1) in ROUTES ? location.hash.slice(1) : "accounts";
   document.querySelectorAll(".tabs a").forEach((a) => a.classList.toggle("active", a.dataset.tab === tab));
   try {
     await ROUTES[tab]();

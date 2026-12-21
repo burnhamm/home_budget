@@ -29,16 +29,22 @@ def main() -> None:
         raise SystemExit(f"{config.db_path} already has {n} transactions; use --force to wipe it")
     conn.executescript("DELETE FROM transactions; DELETE FROM accounts; DELETE FROM exchange_rates;")
 
+    # name: (currency, opening balance, group, colour, icon)
     accounts = {
-        "Main account": ("EUR", 250000),
-        "Savings": ("EUR", 1200000),
-        "PLN wallet": ("PLN", 600000),
-        "US card": ("USD", 30000),
+        "Main account": ("EUR", 250000, "regular", "#6366f1", "bank"),
+        "Credit card": ("EUR", 0, "regular", "#ef4444", "card"),
+        "PLN wallet": ("PLN", 600000, "regular", "#f97316", "cash"),
+        "US card": ("USD", 30000, "regular", "#0ea5e9", "globe"),
+        "Savings": ("EUR", 1200000, "savings", "#22c55e", "piggy"),
+        "Holiday fund": ("EUR", 180000, "savings", "#14b8a6", "plane"),
+        "Old bank": ("EUR", 4250, "regular", "#64748b", "briefcase"),
     }
     acc_ids = {}
-    for name, (cur, start) in accounts.items():
+    for name, (cur, start, kind, color, icon) in accounts.items():
         acc_ids[name] = conn.execute(
-            "INSERT INTO accounts (name, currency, starting_balance) VALUES (?, ?, ?)", (name, cur, start)
+            "INSERT INTO accounts (name, currency, starting_balance, kind, color, icon) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (name, cur, start, kind, color, icon),
         ).lastrowid
     conn.executemany(
         "INSERT INTO exchange_rates (from_currency, to_currency, rate) VALUES (?, ?, ?)",
@@ -68,17 +74,37 @@ def main() -> None:
         for _ in range(rnd.randint(2, 4)):
             rows.append((day(rnd.randint(1, 28)), acc_ids["PLN wallet"], cats["Groceries"], "expense", rnd.randint(3000, 25000), "Market"))
         rows.append((day(rnd.randint(1, 28)), acc_ids["PLN wallet"], cats["Entertainment"], "expense", rnd.randint(4000, 15000), "Cinema"))
+        rows.append((day(rnd.randint(1, 28)), acc_ids["Credit card"], cats["Eating out"], "expense", rnd.randint(2000, 8000), "Dinner"))
+        if back == 6:
+            rows.append((day(15), acc_ids["Old bank"], cats["Utilities"], "expense", 1500, "Account fee"))
         if back % 2 == 0:
             rows.append((day(rnd.randint(1, 28)), acc_ids["US card"], cats["Entertainment"], "expense", rnd.randint(999, 2999), "Streaming"))
         if rnd.random() < 0.4:
             rows.append((day(rnd.randint(1, 28)), acc_ids["Main account"], cats["Health"], "expense", rnd.randint(2000, 12000), "Pharmacy"))
+    # Most transactions are in the account's currency...
+    currency_of = {acc_ids[name]: cur for name, (cur, *_rest) in accounts.items()}
+    full_rows = [(d, a, c, t, amt, currency_of[a], amt, note) for d, a, c, t, amt, note in rows]
+    # ...plus a few card payments abroad, charged to EUR accounts at a slightly worse rate.
+    for back in range(3):
+        y, m = today.year, today.month - back
+        while m < 1:
+            y, m = y - 1, m + 12
+        date = min(dt.date(y, m, 12), today).isoformat()
+        usd = rnd.randint(1500, 9000)
+        full_rows.append((date, acc_ids["Main account"], cats["Eating out"], "expense",
+                          usd, "USD", round(usd / 1.08 * 1.015), "Trip: dinner in USD"))
+        pln = rnd.randint(5000, 30000)
+        full_rows.append((date, acc_ids["Credit card"], cats["Groceries"], "expense",
+                          pln, "PLN", round(pln * 0.234 * 1.01), "Shopping in Poland"))
     conn.executemany(
-        "INSERT INTO transactions (date, account_id, category_id, type, amount, note) VALUES (?, ?, ?, ?, ?, ?)",
-        rows,
+        "INSERT INTO transactions (date, account_id, category_id, type, amount, currency, account_amount, note) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        full_rows,
     )
+    conn.execute("UPDATE accounts SET archived = 1 WHERE id = ?", (acc_ids["Old bank"],))
     conn.commit()
     conn.close()
-    print(f"seeded {len(rows)} fake transactions into {config.db_path}")
+    print(f"seeded {len(full_rows)} fake transactions into {config.db_path}")
 
 
 if __name__ == "__main__":
