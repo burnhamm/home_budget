@@ -79,14 +79,28 @@ class AccountIn(BaseModel):
         return v
 
 
+CATEGORY_ICONS = {
+    "tag", "cart", "utensils", "coffee", "home", "bolt", "wifi", "phone", "bus", "car",
+    "fuel", "plane", "heart", "pill", "shirt", "film", "music", "book", "dumbbell", "paw",
+    "gift", "shield", "receipt", "briefcase", "coins", "chart", "piggy", "cash",
+}
+
+
 class CategoryIn(BaseModel):
     name: str = Field(max_length=100)
     color: str
     type: TxType
+    icon: str = "tag"
 
     _name = field_validator("name")(_check_name)
-
     _color = field_validator("color")(_check_color)
+
+    @field_validator("icon")
+    @classmethod
+    def _icon(cls, v: str) -> str:
+        if v not in CATEGORY_ICONS:
+            raise ValueError(f"unknown icon '{v}'")
+        return v
 
 
 class TransactionIn(BaseModel):
@@ -289,7 +303,7 @@ def set_archived(account_id: int, body: ArchiveIn, conn=Depends(get_conn)):
 # --------------------------------------------------------------------------- categories
 
 CATEGORY_SELECT = """
-SELECT c.id, c.name, c.color, c.type, COUNT(t.id) AS transaction_count
+SELECT c.id, c.name, c.color, c.type, c.icon, COUNT(t.id) AS transaction_count
 FROM categories c LEFT JOIN transactions t ON t.category_id = c.id
 """
 
@@ -311,8 +325,8 @@ def list_categories(conn=Depends(get_conn)):
 def create_category(body: CategoryIn, conn=Depends(get_conn)):
     try:
         cur = conn.execute(
-            "INSERT INTO categories (name, color, type) VALUES (?, ?, ?)",
-            (body.name, body.color, body.type),
+            "INSERT INTO categories (name, color, type, icon) VALUES (?, ?, ?, ?)",
+            (body.name, body.color, body.type, body.icon),
         )
         conn.commit()
     except sqlite3.IntegrityError:
@@ -327,8 +341,8 @@ def update_category(category_id: int, body: CategoryIn, conn=Depends(get_conn)):
         raise HTTPException(409, "cannot change the type of a category that has transactions")
     try:
         conn.execute(
-            "UPDATE categories SET name = ?, color = ?, type = ? WHERE id = ?",
-            (body.name, body.color, body.type, category_id),
+            "UPDATE categories SET name = ?, color = ?, type = ?, icon = ? WHERE id = ?",
+            (body.name, body.color, body.type, body.icon, category_id),
         )
         conn.commit()
     except sqlite3.IntegrityError:
@@ -355,7 +369,8 @@ TX_SELECT = """
 SELECT t.id, t.date, t.type, t.amount, t.currency, t.account_amount, t.note,
        t.account_id, a.name AS account_name, a.currency AS account_currency,
        a.archived AS account_archived, a.color AS account_color, a.icon AS account_icon,
-       t.category_id, c.name AS category_name, c.color AS category_color
+       t.category_id, c.name AS category_name, c.color AS category_color,
+       c.icon AS category_icon
 FROM transactions t
 JOIN accounts a ON a.id = t.account_id
 JOIN categories c ON c.id = t.category_id

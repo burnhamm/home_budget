@@ -349,3 +349,36 @@ def test_migrates_old_transactions_table(tmp_path):
     rows = [dict(r) for r in db.connect(path).execute("SELECT * FROM transactions")]
     assert rows == [{"id": 1, "date": "2026-01-05", "account_id": 1, "category_id": 1, "type": "expense",
                      "amount": 1999, "currency": "PLN", "account_amount": 1999, "note": "lunch"}]
+
+
+# --------------------------------------------------------------- category icons
+
+def test_category_icon(client):
+    defaults = {c["name"]: c["icon"] for c in client.get("/api/categories").json()}
+    assert defaults["Groceries"] == "cart" and defaults["Salary"] == "briefcase"
+    r = client.post("/api/categories", json={"name": "Pets", "color": "#a855f7", "type": "expense", "icon": "paw"})
+    assert r.status_code == 201 and r.json()["icon"] == "paw"
+    cid = r.json()["id"]
+    r = client.put(f"/api/categories/{cid}", json={"name": "Pets", "color": "#a855f7", "type": "expense", "icon": "heart"})
+    assert r.json()["icon"] == "heart"
+    assert client.post("/api/categories", json={"name": "X", "color": "#000000", "type": "expense",
+                                                "icon": "wallet"}).status_code == 422  # account-only icon
+    acc = make_account(client)
+    tx = add_tx(client, acc["id"], cid, "expense", 100).json()
+    assert tx["category_icon"] == "heart"
+
+
+def test_category_icon_migration(tmp_path):
+    from app import db
+    path = tmp_path / "old.db"
+    conn = sqlite3.connect(path)
+    conn.executescript("""
+        CREATE TABLE categories (id INTEGER PRIMARY KEY, name TEXT NOT NULL, color TEXT NOT NULL,
+                                 type TEXT NOT NULL, UNIQUE (name, type));
+        INSERT INTO categories (name, color, type) VALUES ('Groceries', '#f97316', 'expense'),
+                                                          ('Hobby', '#000000', 'expense');
+    """)
+    conn.close()
+    db.init_db(path)
+    icons = dict(db.connect(path).execute("SELECT name, icon FROM categories").fetchall())
+    assert icons == {"Groceries": "cart", "Hobby": "tag"}

@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS categories (
     name  TEXT NOT NULL,
     color TEXT NOT NULL,
     type  TEXT NOT NULL CHECK (type IN ('income', 'expense')),
+    icon  TEXT NOT NULL DEFAULT 'tag',
     UNIQUE (name, type)
 );
 
@@ -64,16 +65,16 @@ TX_COLUMNS = """
 SCHEMA = SCHEMA.replace("TX_COLUMNS", TX_COLUMNS)
 
 DEFAULT_CATEGORIES = [
-    ("Salary", "#22c55e", "income"),
-    ("Other income", "#14b8a6", "income"),
-    ("Groceries", "#f97316", "expense"),
-    ("Housing", "#6366f1", "expense"),
-    ("Utilities", "#0ea5e9", "expense"),
-    ("Transport", "#eab308", "expense"),
-    ("Eating out", "#ec4899", "expense"),
-    ("Health", "#ef4444", "expense"),
-    ("Entertainment", "#a855f7", "expense"),
-    ("Other", "#64748b", "expense"),
+    ("Salary", "#22c55e", "income", "briefcase"),
+    ("Other income", "#14b8a6", "income", "coins"),
+    ("Groceries", "#f97316", "expense", "cart"),
+    ("Housing", "#6366f1", "expense", "home"),
+    ("Utilities", "#0ea5e9", "expense", "bolt"),
+    ("Transport", "#eab308", "expense", "bus"),
+    ("Eating out", "#ec4899", "expense", "utensils"),
+    ("Health", "#ef4444", "expense", "pill"),
+    ("Entertainment", "#a855f7", "expense", "film"),
+    ("Other", "#64748b", "expense", "tag"),
 ]
 
 
@@ -97,7 +98,7 @@ def init_db(db_path: Path) -> None:
             conn.execute("INSERT INTO settings (key, value) VALUES ('base_currency', 'EUR')")
             if conn.execute("SELECT COUNT(*) FROM categories").fetchone()[0] == 0:
                 conn.executemany(
-                    "INSERT INTO categories (name, color, type) VALUES (?, ?, ?)", DEFAULT_CATEGORIES
+                    "INSERT INTO categories (name, color, type, icon) VALUES (?, ?, ?, ?)", DEFAULT_CATEGORIES
                 )
         conn.commit()
     finally:
@@ -110,6 +111,7 @@ ADDED_COLUMNS = [
     ("accounts", "archived", "INTEGER NOT NULL DEFAULT 0"),
     ("accounts", "color", "TEXT NOT NULL DEFAULT '#6366f1'"),
     ("accounts", "icon", "TEXT NOT NULL DEFAULT 'wallet'"),
+    ("categories", "icon", "TEXT NOT NULL DEFAULT 'tag'"),
 ]
 
 
@@ -119,6 +121,12 @@ def migrate(conn: sqlite3.Connection) -> None:
         existing = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
         if column not in existing:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+            if (table, column) == ("categories", "icon"):
+                # Give the built-in categories their usual icons; others keep 'tag'.
+                conn.executemany(
+                    "UPDATE categories SET icon = ? WHERE name = ? AND type = ?",
+                    [(icon, name, type_) for name, _color, type_, icon in DEFAULT_CATEGORIES],
+                )
 
     # Transactions before multi-currency support had a single `amount` in the account's
     # currency. Rebuild the table, copying it into both amount pairs.

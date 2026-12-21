@@ -676,8 +676,8 @@ async function refreshTxList() {
         return `
         <tr>
           <td class="date">${fmtDate(t.date)}</td>
-          <td><span class="chip"><span class="dot" style="background:${t.category_color}"></span>${esc(t.category_name)}</span>
-              ${t.note ? `<div class="note">${esc(t.note)}</div>` : ""}</td>
+          <td><div class="cat-cell">${catIcon({ color: t.category_color, icon: t.category_icon })}
+              <div><div class="cat-name">${esc(t.category_name)}</div>${t.note ? `<div class="note">${esc(t.note)}</div>` : ""}</div></div></td>
           <td><span class="acc-cell">${accIcon({ color: t.account_color, icon: t.account_icon }, "sm")}${esc(t.account_name)}</span></td>
           <td class="num ${t.type === "income" ? "pos" : "neg"}">${sign}${fmt(t.amount, t.currency)}
             ${foreign ? `<div class="fx-sub" title="Charged to the account">${sign}${fmt(t.account_amount, t.account_currency)}</div>` : ""}</td>
@@ -726,7 +726,8 @@ function editTransaction(tx) {
    Accounts
    ====================================================================== */
 
-const ACCOUNT_ICONS = {
+/** Icon library (24×24 stroke paths) shared by accounts and categories. */
+const ICON_PATHS = {
   wallet: `<path d="M3 7h15a3 3 0 0 1 3 3v7a3 3 0 0 1-3 3H6a3 3 0 0 1-3-3V7z"/><path d="M3 7l12-4v4"/><circle cx="16.5" cy="13.5" r="1.2"/>`,
   bank: `<path d="M3 10l9-6 9 6"/><path d="M5 10v8M9.5 10v8M14.5 10v8M19 10v8"/><path d="M3 21h18"/>`,
   card: `<rect x="2.5" y="5" width="19" height="14" rx="2.5"/><path d="M2.5 10h19M6.5 15h4"/>`,
@@ -741,11 +742,64 @@ const ACCOUNT_ICONS = {
   coins: `<ellipse cx="9" cy="7" rx="6" ry="3"/><path d="M3 7v5c0 1.7 2.7 3 6 3s6-1.3 6-3V7"/><path d="M9 15v2c0 1.7 2.7 3 6 3s6-1.3 6-3v-5c0-1.6-2.4-2.9-5.5-3"/>`,
   globe: `<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3.5 3 14.5 0 18M12 3c-3 3.5-3 14.5 0 18"/>`,
   heart: `<path d="M12 20s-8-5-8-11a4.5 4.5 0 0 1 8-2.8A4.5 4.5 0 0 1 20 9c0 6-8 11-8 11z"/>`,
+  tag: `<path d="M3 12V4a1 1 0 0 1 1-1h8l9 9-9 9-9-9z"/><circle cx="7.5" cy="7.5" r="1.3"/>`,
+  cart: `<circle cx="9" cy="20" r="1.4"/><circle cx="18" cy="20" r="1.4"/><path d="M2.5 3.5h3l2.6 12h11l2-8.5H6.4"/>`,
+  utensils: `<path d="M6 3v7a3 3 0 0 0 6 0V3M9 3v18"/><path d="M18 21V3c-2 0-3 3-3 6v5h3"/>`,
+  coffee: `<path d="M4 9h13v5a5 5 0 0 1-5 5H9a5 5 0 0 1-5-5V9z"/><path d="M17 11h1.5a2.5 2.5 0 0 1 0 5H17M8 3v3M12 3v3"/>`,
+  bolt: `<path d="M13 2L4 14h7l-1 8 9-12h-7l1-8z"/>`,
+  wifi: `<path d="M2 9a15 15 0 0 1 20 0M5.5 12.5a10 10 0 0 1 13 0M9 16a5 5 0 0 1 6 0"/><path d="M12 19.5v.01"/>`,
+  phone: `<rect x="6.5" y="2.5" width="11" height="19" rx="2.5"/><path d="M11 18h2"/>`,
+  bus: `<rect x="4" y="3" width="16" height="15" rx="3"/><path d="M4 11h16M8 18v3M16 18v3"/><path d="M8 14.5v.01M16 14.5v.01"/>`,
+  fuel: `<path d="M4 21V5a2 2 0 0 1 2-2h7a2 2 0 0 1 2 2v16M3 21h13M4 10h11"/><path d="M15 8l3 3v6a1.5 1.5 0 0 0 3 0V9l-3-3"/>`,
+  pill: `<rect x="2.5" y="8.5" width="19" height="7" rx="3.5" transform="rotate(-45 12 12)"/><path d="M9.5 9.5l5 5"/>`,
+  shirt: `<path d="M8 3l-5 3 2 4 2-1v12h10V9l2 1 2-4-5-3a4 4 0 0 1-8 0z"/>`,
+  film: `<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M3 9h4M3 15h4M17 9h4M17 15h4"/>`,
+  music: `<path d="M9 18V5l11-2v13"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="17.5" cy="16" r="2.5"/>`,
+  book: `<path d="M4 4h6a3 3 0 0 1 3 3v13a2 2 0 0 0-2-2H4z"/><path d="M20 4h-6a3 3 0 0 0-3 3v13a2 2 0 0 1 2-2h7z"/>`,
+  dumbbell: `<path d="M6 7v10M18 7v10M3 9.5v5M21 9.5v5M6 12h12"/>`,
+  paw: `<circle cx="7" cy="9" r="1.8"/><circle cx="12" cy="6.5" r="1.8"/><circle cx="17" cy="9" r="1.8"/><path d="M8 16c0-2.5 2-4.5 4-4.5s4 2 4 4.5c0 1.7-1.3 2.5-2.5 2.5h-3C9.3 18.5 8 17.7 8 16z"/>`,
+  shield: `<path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z"/>`,
+  receipt: `<path d="M5 3h14v18l-3-2-2 2-2-2-2 2-2-2-3 2z"/><path d="M9 8h6M9 12h6"/>`,
 };
-const ACCOUNT_COLORS = ["#6366f1", "#0ea5e9", "#14b8a6", "#22c55e", "#eab308", "#f97316", "#ef4444", "#ec4899", "#a855f7", "#64748b"];
+const ACCOUNT_ICONS = ["wallet", "bank", "card", "cash", "piggy", "chart", "home", "car", "plane", "gift", "briefcase", "coins", "globe", "heart"];
+const CATEGORY_ICONS = ["tag", "cart", "utensils", "coffee", "home", "bolt", "wifi", "phone", "bus", "car", "fuel", "plane",
+  "heart", "pill", "shirt", "film", "music", "book", "dumbbell", "paw", "gift", "shield", "receipt", "briefcase", "coins", "chart", "piggy", "cash"];
+const PALETTE_COLORS = ["#6366f1", "#0ea5e9", "#14b8a6", "#22c55e", "#eab308", "#f97316", "#ef4444", "#ec4899", "#a855f7", "#64748b"];
 
 function accIcon(a, size = "") {
-  return `<span class="acc-icon ${size}" style="--acc:${a.color}"><svg viewBox="0 0 24 24">${ACCOUNT_ICONS[a.icon] || ACCOUNT_ICONS.wallet}</svg></span>`;
+  return `<span class="acc-icon ${size}" style="--acc:${a.color}"><svg viewBox="0 0 24 24">${ICON_PATHS[a.icon] || ICON_PATHS.wallet}</svg></span>`;
+}
+
+/** Category badge: a circle filled with the category colour, its icon on top. */
+function catIcon(c, size = "") {
+  return `<span class="cat-icon ${size}" style="--cat:${c.color};--cat-fg:${textOn(c.color)}"><svg viewBox="0 0 24 24">${ICON_PATHS[c.icon] || ICON_PATHS.tag}</svg></span>`;
+}
+
+/** Colour swatches (+ custom colour) and an icon grid; shared by the account and category windows. */
+function appearanceFields({ color, icon, icons }) {
+  return `
+    <div class="field"><label>Colour</label>
+      <div class="swatches">${PALETTE_COLORS.map((c) => `<button type="button" class="swatch ${c === color ? "on" : ""}" data-color="${c}" style="--sw:${c}" aria-label="${c}"></button>`).join("")}
+        <label class="swatch custom" title="Custom colour"><input type="color" name="color" value="${color}"></label></div></div>
+    <div class="field"><label>Icon</label>
+      <div class="icon-grid">${icons.map((k) =>
+        `<button type="button" class="icon-opt ${k === icon ? "on" : ""}" data-icon="${k}" title="${k}"><svg viewBox="0 0 24 24">${ICON_PATHS[k]}</svg></button>`).join("")}</div></div>`;
+}
+
+/** Wire appearanceFields: keeps st.color / st.icon current and calls onChange after each pick. */
+function bindAppearance(form, st, onChange) {
+  const sync = () => {
+    form.querySelectorAll(".swatch[data-color]").forEach((s) => s.classList.toggle("on", s.dataset.color === st.color));
+    form.querySelectorAll(".icon-opt").forEach((b) => b.classList.toggle("on", b.dataset.icon === st.icon));
+    form.querySelector(".icon-grid").style.setProperty("--acc", st.color);
+    onChange();
+  };
+  form.querySelectorAll(".swatch[data-color]").forEach((s) => s.addEventListener("click", () => {
+    st.color = s.dataset.color; form.querySelector("[name=color]").value = st.color; sync();
+  }));
+  form.querySelector("[name=color]").addEventListener("input", (e) => { st.color = e.target.value; sync(); });
+  form.querySelectorAll(".icon-opt").forEach((b) => b.addEventListener("click", () => { st.icon = b.dataset.icon; sync(); }));
+  sync();
 }
 
 const ACCOUNT_GROUPS = [
@@ -853,7 +907,7 @@ function accountModal(acc) {
   const editing = !!acc;
   const locked = editing && acc.transaction_count > 0;
   const cur = acc ? acc.currency : state.settings.base_currency;
-  const color = acc?.color || ACCOUNT_COLORS[state.accounts.length % ACCOUNT_COLORS.length];
+  const color = acc?.color || PALETTE_COLORS[state.accounts.length % PALETTE_COLORS.length];
   const icon = acc?.icon || "wallet";
   const kind = acc?.kind || "regular";
   const balanceText = acc ? toInput(acc.balance, acc.currency) : "0";
@@ -874,32 +928,19 @@ function accountModal(acc) {
           <input class="amount" name="balance" inputmode="decimal" value="${balanceText}"></div>
       </div>
       ${editing ? `<p class="muted hint-line">Change the balance to adjust it manually. Transactions keep updating it afterwards.${locked ? " Currency can't change once the account has transactions." : ""}</p>` : ""}
-      <div class="field"><label>Colour</label>
-        <div class="swatches">${ACCOUNT_COLORS.map((c) => `<button type="button" class="swatch ${c === color ? "on" : ""}" data-color="${c}" style="--sw:${c}" aria-label="${c}"></button>`).join("")}
-          <label class="swatch custom" title="Custom colour"><input type="color" name="color" value="${color}"></label></div></div>
-      <div class="field"><label>Icon</label>
-        <div class="icon-grid">${Object.entries(ACCOUNT_ICONS).map(([k, path]) =>
-          `<button type="button" class="icon-opt ${k === icon ? "on" : ""}" data-icon="${k}" title="${k}"><svg viewBox="0 0 24 24">${path}</svg></button>`).join("")}</div></div>`,
+      ${appearanceFields({ color, icon, icons: ACCOUNT_ICONS })}`,
     onOpen: (form) => {
       const st = { color, icon, kind };
       const preview = () => {
         form.querySelector(".acc-preview .acc-icon").outerHTML = accIcon(st, "lg");
         form.querySelector(".acc-preview .muted").textContent = st.kind === "savings" ? "Savings" : "Account";
-        form.querySelectorAll(".swatch[data-color]").forEach((s) => s.classList.toggle("on", s.dataset.color === st.color));
-        form.querySelectorAll(".icon-opt").forEach((b) => b.classList.toggle("on", b.dataset.icon === st.icon));
-        form.querySelector(".icon-grid").style.setProperty("--acc", st.color);
       };
       form._acc = st;
       bindSeg(form, "kind", (v) => { st.kind = v; preview(); });
-      form.querySelectorAll(".swatch[data-color]").forEach((s) => s.addEventListener("click", () => {
-        st.color = s.dataset.color; form.querySelector("[name=color]").value = st.color; preview();
-      }));
-      form.querySelector("[name=color]").addEventListener("input", (e) => { st.color = e.target.value; preview(); });
-      form.querySelectorAll(".icon-opt").forEach((b) => b.addEventListener("click", () => { st.icon = b.dataset.icon; preview(); }));
       form.querySelector("[name=name]").addEventListener("input", (e) => {
         form.querySelector("#pv-name").textContent = e.target.value || "New account";
       });
-      preview();
+      bindAppearance(form, st, preview);
     },
     onSubmit: async (form) => {
       const st = form._acc;
@@ -1125,7 +1166,7 @@ async function renderSettings() {
   const catList = (type) => {
     const list = state.categories.filter((c) => c.type === type);
     return list.length ? list.map((c) => `
-      <div class="li"><span class="dot" style="background:${c.color}"></span>
+      <div class="li">${catIcon(c, "sm")}
         <span class="grow">${esc(c.name)}</span><span class="count">${c.transaction_count} tx</span>
         <button class="link-btn" data-cedit="${c.id}">Edit</button><button class="link-btn del" data-cdel="${c.id}">Delete</button></div>`).join("")
       : `<div class="muted" style="padding:8px 0">None yet.</div>`;
@@ -1203,27 +1244,39 @@ async function renderSettings() {
   }));
 }
 
-const PALETTE = ["#6366f1", "#ec4899", "#f97316", "#eab308", "#22c55e", "#14b8a6", "#0ea5e9", "#a855f7", "#ef4444", "#64748b"];
-
 function categoryModal(cat) {
   const editing = !!cat;
   const locked = editing && cat.transaction_count > 0;
-  const color = cat?.color || PALETTE[state.categories.length % PALETTE.length];
+  const color = cat?.color || PALETTE_COLORS[state.categories.length % PALETTE_COLORS.length];
+  const icon = cat?.icon || "tag";
+  const type = cat?.type || "expense";
+  const typeName = (t) => (t === "income" ? "Income category" : "Expense category");
   modal.open({
     title: editing ? "Edit category" : "New category",
     body: `
-      <div class="field"><label>Type</label>${typeSeg("ctype", cat?.type || "expense")}
+      <div class="acc-preview">${catIcon({ color, icon }, "lg")}<div><strong id="pv-name">${esc(cat?.name || "New category")}</strong>
+        <div class="muted" style="font-size:13px">${typeName(type)}</div></div></div>
+      <div class="field"><label>Name</label><input name="name" maxlength="100" value="${esc(cat?.name || "")}" required></div>
+      <div class="field"><label>Type</label>${typeSeg("ctype", type)}
         ${locked ? `<p class="muted" style="font-size:13px;margin:6px 0 0">Type can't be changed while transactions use this category.</p>` : ""}</div>
-      <div class="row">
-        <div class="field" style="flex:3"><label>Name</label><input name="name" maxlength="100" value="${esc(cat?.name || "")}" required></div>
-        <div class="field" style="flex:1"><label>Color</label><input type="color" name="color" value="${color}"></div>
-      </div>`,
+      ${appearanceFields({ color, icon, icons: CATEGORY_ICONS })}`,
     onOpen: (form) => {
+      const st = { color, icon, type };
+      const preview = () => {
+        form.querySelector(".acc-preview .cat-icon").outerHTML = catIcon(st, "lg");
+        form.querySelector(".acc-preview .muted").textContent = typeName(st.type);
+      };
+      form._cat = st;
       if (locked) form.querySelectorAll('[data-seg="ctype"] button').forEach((b) => (b.disabled = true));
-      else bindSeg(form, "ctype", () => {});
+      else bindSeg(form, "ctype", (v) => { st.type = v; preview(); });
+      form.querySelector("[name=name]").addEventListener("input", (e) => {
+        form.querySelector("#pv-name").textContent = e.target.value || "New category";
+      });
+      bindAppearance(form, st, preview);
     },
     onSubmit: async (form) => {
-      const body = { name: form.querySelector("[name=name]").value, color: form.querySelector("[name=color]").value, type: segValue(form, "ctype") };
+      const st = form._cat;
+      const body = { name: form.querySelector("[name=name]").value, color: st.color, icon: st.icon, type: segValue(form, "ctype") };
       if (editing) await api("PUT", `/categories/${cat.id}`, body);
       else await api("POST", "/categories", body);
       state.categories = await api("GET", "/categories");
