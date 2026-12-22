@@ -33,6 +33,20 @@ CREATE INDEX IF NOT EXISTS idx_tx_date ON transactions(date);
 CREATE INDEX IF NOT EXISTS idx_tx_account ON transactions(account_id);
 CREATE INDEX IF NOT EXISTS idx_tx_category ON transactions(category_id);
 
+-- Money moved between two of the user's own accounts. Not income or expense, so it never
+-- appears in the summary or budgets. from_amount / to_amount are in each account's currency.
+CREATE TABLE IF NOT EXISTS transfers (
+    id              INTEGER PRIMARY KEY,
+    date            TEXT    NOT NULL,
+    from_account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE RESTRICT,
+    to_account_id   INTEGER NOT NULL REFERENCES accounts(id) ON DELETE RESTRICT,
+    from_amount     INTEGER NOT NULL CHECK (from_amount > 0),
+    to_amount       INTEGER NOT NULL CHECK (to_amount > 0),
+    note            TEXT,
+    CHECK (from_account_id <> to_account_id)
+);
+CREATE INDEX IF NOT EXISTS idx_transfer_date ON transfers(date);
+
 CREATE TABLE IF NOT EXISTS exchange_rates (
     id            INTEGER PRIMARY KEY,
     from_currency TEXT NOT NULL,

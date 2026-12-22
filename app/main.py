@@ -211,20 +211,31 @@ def meta():
 
 # --------------------------------------------------------------------------- accounts
 
+# Balance = hidden opening offset + income - expenses + transfers in - transfers out.
+# "transaction_count" counts transactions and transfers: both lock the currency and block deletion.
 ACCOUNT_SELECT = """
 SELECT a.id, a.name, a.currency, a.kind, a.archived, a.color, a.icon,
        a.starting_balance
-         + COALESCE(SUM(CASE WHEN t.type = 'income'  THEN t.account_amount END), 0)
-         - COALESCE(SUM(CASE WHEN t.type = 'expense' THEN t.account_amount END), 0) AS balance,
-       COUNT(t.id) AS transaction_count,
-       COUNT(CASE WHEN substr(t.date, 1, 4) = strftime('%Y', 'now', 'localtime') THEN 1 END)
+         + COALESCE((SELECT SUM(CASE WHEN t.type = 'income' THEN t.account_amount ELSE -t.account_amount END)
+                     FROM transactions t WHERE t.account_id = a.id), 0)
+         + COALESCE((SELECT SUM(tr.to_amount) FROM transfers tr WHERE tr.to_account_id = a.id), 0)
+         - COALESCE((SELECT SUM(tr.from_amount) FROM transfers tr WHERE tr.from_account_id = a.id), 0)
+         AS balance,
+       (SELECT COUNT(*) FROM transactions t WHERE t.account_id = a.id)
+         + (SELECT COUNT(*) FROM transfers tr WHERE a.id IN (tr.from_account_id, tr.to_account_id))
+         AS transaction_count,
+       (SELECT COUNT(*) FROM transactions t
+         WHERE t.account_id = a.id AND substr(t.date, 1, 4) = strftime('%Y', 'now', 'localtime'))
+         + (SELECT COUNT(*) FROM transfers tr
+            WHERE a.id IN (tr.from_account_id, tr.to_account_id)
+              AND substr(tr.date, 1, 4) = strftime('%Y', 'now', 'localtime'))
          AS transactions_this_year
-FROM accounts a LEFT JOIN transactions t ON t.account_id = a.id
+FROM accounts a
 """
 
 
 def fetch_account(conn: sqlite3.Connection, account_id: int) -> dict:
-    row = conn.execute(ACCOUNT_SELECT + " WHERE a.id = ? GROUP BY a.id", (account_id,)).fetchone()
+    row = conn.execute(ACCOUNT_SELECT + " WHERE a.id = ?", (account_id,)).fetchone()
     if row is None:
         raise HTTPException(404, f"account {account_id} not found")
     account = dict(row)
@@ -234,7 +245,7 @@ def fetch_account(conn: sqlite3.Connection, account_id: int) -> dict:
 
 @api.get("/accounts")
 def list_accounts(conn=Depends(get_conn)):
-    rows = conn.execute(ACCOUNT_SELECT + " GROUP BY a.id ORDER BY a.name COLLATE NOCASE")
+    rows = conn.execute(ACCOUNT_SELECT + " ORDER BY a.name COLLATE NOCASE")
     return [{**dict(r), "archived": bool(r["archived"])} for r in rows]
 
 
@@ -282,7 +293,7 @@ def delete_account(account_id: int, conn=Depends(get_conn)):
     if existing["transaction_count"] > 0:
         raise HTTPException(
             409,
-            f"account has {existing['transaction_count']} transaction(s); archive it instead",
+            f"account has {existing['transaction_count']} transaction(s) or transfer(s); archive it instead",
         )
     conn.execute("DELETE FROM accounts WHERE id = ?", (account_id,))
     conn.commit()
@@ -494,6 +505,131 @@ def delete_transaction(tx_id: int, conn=Depends(get_conn)):
     old = get_or_404(conn, "transactions", tx_id)
     require_active_account(conn, old["account_id"])
     conn.execute("DELETE FROM transactions WHERE id = ?", (tx_id,))
+    conn.commit()
+
+
+# --------------------------------------------------------------------------- transfers
+
+class TransferIn(BaseModel):
+    date: dt.date
+    from_account_id: int
+    to_account_id: int
+    from_amount: int = Field(gt=0, description="Amount leaving the source account, in its currency")
+    to_amount: Optional[int] = Field(
+        default=None, gt=0,
+        description="Amount arriving in the destination account, in its currency. Required when the "
+                    "two accounts use different currencies; otherwise equal to from_amount.",
+    )
+    note: Optional[str] = Field(default=None, max_length=500)
+
+    @field_validator("note")
+    @classmethod
+    def _note(cls, v: Optional[str]) -> Optional[str]:
+        return (v.strip() or None) if v is not None else None
+
+
+TRANSFER_SELECT = """
+SELECT tr.id, tr.date, tr.from_amount, tr.to_amount, tr.note,
+       tr.from_account_id, fa.name AS from_account_name, fa.currency AS from_currency,
+       fa.color AS from_account_color, fa.icon AS from_account_icon, fa.archived AS from_account_archived,
+       tr.to_account_id, ta.name AS to_account_name, ta.currency AS to_currency,
+       ta.color AS to_account_color, ta.icon AS to_account_icon, ta.archived AS to_account_archived
+FROM transfers tr
+JOIN accounts fa ON fa.id = tr.from_account_id
+JOIN accounts ta ON ta.id = tr.to_account_id
+"""
+
+
+def _transfer_dict(row: sqlite3.Row) -> dict:
+    d = dict(row)
+    d["from_account_archived"] = bool(d["from_account_archived"])
+    d["to_account_archived"] = bool(d["to_account_archived"])
+    return d
+
+
+def fetch_transfer(conn: sqlite3.Connection, transfer_id: int) -> dict:
+    row = conn.execute(TRANSFER_SELECT + " WHERE tr.id = ?", (transfer_id,)).fetchone()
+    if row is None:
+        raise HTTPException(404, f"transfer {transfer_id} not found")
+    return _transfer_dict(row)
+
+
+def validate_transfer(conn: sqlite3.Connection, body: TransferIn) -> int:
+    """Check the transfer; return the amount received by the destination account."""
+    if body.from_account_id == body.to_account_id:
+        raise HTTPException(422, "choose two different accounts")
+    require_active_account(conn, body.from_account_id)
+    require_active_account(conn, body.to_account_id)
+    src = get_or_404(conn, "accounts", body.from_account_id)
+    dst = get_or_404(conn, "accounts", body.to_account_id)
+    if src["currency"] == dst["currency"]:
+        if body.to_amount is not None and body.to_amount != body.from_amount:
+            raise HTTPException(422, "both accounts use the same currency: to_amount must equal from_amount")
+        return body.from_amount
+    if body.to_amount is None:
+        raise HTTPException(
+            422,
+            f"the accounts use different currencies ({src['currency']} → {dst['currency']}): "
+            "give the amount received (to_amount)",
+        )
+    return body.to_amount
+
+
+@api.get("/transfers")
+def list_transfers(
+    account_id: Optional[int] = Query(default=None, description="either side of the transfer"),
+    date_from: Optional[dt.date] = Query(default=None, description="inclusive"),
+    date_to: Optional[dt.date] = Query(default=None, description="inclusive"),
+    conn=Depends(get_conn),
+):
+    where, params = [], []
+    if account_id is not None:
+        where.append("(tr.from_account_id = ? OR tr.to_account_id = ?)")
+        params += [account_id, account_id]
+    if date_from is not None:
+        where.append("tr.date >= ?")
+        params.append(date_from.isoformat())
+    if date_to is not None:
+        where.append("tr.date <= ?")
+        params.append(date_to.isoformat())
+    sql = TRANSFER_SELECT + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY tr.date DESC, tr.id DESC"
+    return [_transfer_dict(r) for r in conn.execute(sql, params)]
+
+
+@api.post("/transfers", status_code=201)
+def create_transfer(body: TransferIn, conn=Depends(get_conn)):
+    to_amount = validate_transfer(conn, body)
+    cur = conn.execute(
+        "INSERT INTO transfers (date, from_account_id, to_account_id, from_amount, to_amount, note) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        (body.date.isoformat(), body.from_account_id, body.to_account_id, body.from_amount, to_amount, body.note),
+    )
+    conn.commit()
+    return fetch_transfer(conn, cur.lastrowid)
+
+
+@api.put("/transfers/{transfer_id}")
+def update_transfer(transfer_id: int, body: TransferIn, conn=Depends(get_conn)):
+    old = get_or_404(conn, "transfers", transfer_id)
+    require_active_account(conn, old["from_account_id"])
+    require_active_account(conn, old["to_account_id"])
+    to_amount = validate_transfer(conn, body)
+    conn.execute(
+        "UPDATE transfers SET date = ?, from_account_id = ?, to_account_id = ?, from_amount = ?, "
+        "to_amount = ?, note = ? WHERE id = ?",
+        (body.date.isoformat(), body.from_account_id, body.to_account_id, body.from_amount,
+         to_amount, body.note, transfer_id),
+    )
+    conn.commit()
+    return fetch_transfer(conn, transfer_id)
+
+
+@api.delete("/transfers/{transfer_id}", status_code=204)
+def delete_transfer(transfer_id: int, conn=Depends(get_conn)):
+    old = get_or_404(conn, "transfers", transfer_id)
+    require_active_account(conn, old["from_account_id"])
+    require_active_account(conn, old["to_account_id"])
+    conn.execute("DELETE FROM transfers WHERE id = ?", (transfer_id,))
     conn.commit()
 
 

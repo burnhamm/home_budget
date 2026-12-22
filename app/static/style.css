@@ -498,3 +498,12 @@ td .fx-sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
 .stat .hint.vs { font-weight: 600; }
 .stat .hint.vs.good { color: var(--income); }
 .stat .hint.vs.bad { color: var(--expense); }
+
+/* ---------- transfers */
+.transfer-swap { display: flex; justify-content: center; margin: -6px 0 2px; }
+.transfer-swap .link-btn { font-size: 12.5px; }
+.acc-cell.tr-to { margin-top: 4px; }
+.tr-arrow { color: var(--muted); font-size: 13px; width: 12px; display: inline-block; text-align: center; margin-left: -2px; }
+td.transfer-amt { color: var(--text); }
+.transfer-row .acc-cell { font-size: 13.5px; }
+.transfer-row .acc-cell.tr-to { margin-top: 3px; }

@@ -212,10 +212,11 @@ function currencyOptions(selected) {
   return Object.keys(state.currencies).sort().map((c) =>
     `<option ${c === selected ? "selected" : ""}>${c}</option>`).join("");
 }
-function typeSeg(name, value) {
+function typeSeg(name, value, { transfer = false } = {}) {
   return `<div class="seg" data-seg="${name}">
     <button type="button" data-v="expense" class="${value === "expense" ? "on" : ""}">Expense</button>
     <button type="button" data-v="income" class="${value === "income" ? "on" : ""}">Income</button>
+    ${transfer ? `<button type="button" data-v="transfer" class="${value === "transfer" ? "on" : ""}">Transfer</button>` : ""}
   </div>`;
 }
 /** Wire a segmented control; calls onChange(value). */
@@ -384,10 +385,10 @@ function textOn(hex) {
   return yiq >= 165 ? "#111827" : "#ffffff";
 }
 
-function accountPickerHtml(selected) {
+function accountPickerHtml(selected, { name = "account_id" } = {}) {
   return `
-    <div class="acc-picker pop-wrap">
-      <input type="hidden" name="account_id" value="${selected.id}">
+    <div class="acc-picker pop-wrap" data-name="${name}">
+      <input type="hidden" name="${name}" value="${selected.id}">
       <button type="button" class="acc-picker-btn" aria-haspopup="listbox" aria-expanded="false"></button>
       <div class="popover acc-menu" role="listbox" hidden>
         ${activeAccounts().map((a) => `
@@ -398,8 +399,8 @@ function accountPickerHtml(selected) {
 }
 
 /** Colour-coded account dropdown: the field takes the account's colour, with its icon. */
-function bindAccountPicker(root, onChange) {
-  const wrap = root.querySelector(".acc-picker");
+function bindAccountPicker(root, onChange, name = "account_id") {
+  const wrap = root.querySelector(`.acc-picker[data-name="${name}"]`);
   const btn = wrap.querySelector(".acc-picker-btn"), menu = wrap.querySelector(".acc-menu");
   const input = wrap.querySelector("input");
   const paint = (a) => {
@@ -421,28 +422,53 @@ function bindAccountPicker(root, onChange) {
     if (e.key === "ArrowDown") { e.preventDefault(); items[Math.min(i + 1, items.length - 1)].focus(); }
     if (e.key === "ArrowUp") { e.preventDefault(); items[Math.max(i - 1, 0)].focus(); }
   });
-  menu.querySelectorAll(".acc-opt").forEach((o) => o.addEventListener("click", () => {
-    const a = state.accounts.find((x) => x.id === Number(o.dataset.id));
+  const select = (id) => {
+    const a = state.accounts.find((x) => x.id === Number(id));
     input.value = a.id;
-    menu.querySelectorAll(".acc-opt").forEach((x) => x.classList.toggle("on", x === o));
+    menu.querySelectorAll(".acc-opt").forEach((x) => x.classList.toggle("on", Number(x.dataset.id) === a.id));
     paint(a);
+    return a;
+  };
+  menu.querySelectorAll(".acc-opt").forEach((o) => o.addEventListener("click", () => {
+    const a = select(o.dataset.id);
     toggle(false);
     btn.focus();
     if (onChange) onChange(a);
   }));
-  paint(state.accounts.find((x) => x.id === Number(input.value)));
+  select(input.value);
+  return { set: select }; // change the selection without firing onChange
 }
 
 /* ----------------------------------------------------------- transaction form */
 
+/** Exchange-rate label under a pair of amounts: the implied rate once both are filled in,
+ *  otherwise the Settings rate, or a hint when there is none. */
+function renderRate(box, aText, curA, bText, curB) {
+  const a = parseAmount(aText, curA), b = parseAmount(bText, curB);
+  const table = findRate(curA, curB);
+  if (a > 0 && b > 0) {
+    const implied = (b / 10 ** decimals(curB)) / (a / 10 ** decimals(curA));
+    const differs = table != null && Math.abs(implied / table - 1) > 0.0005;
+    box.innerHTML = `Exchange rate <strong>1 ${curA} = ${fmtRate(implied)} ${curB}</strong>` +
+      (differs ? ` <span class="muted">· Settings rate ${fmtRate(table)}</span>` : "");
+    box.className = "fx-rate";
+  } else if (table == null) {
+    box.textContent = `No ${curA}/${curB} rate in Settings: enter both amounts.`;
+    box.className = "fx-rate warn";
+  } else {
+    box.innerHTML = `Settings rate <strong>1 ${curA} = ${fmtRate(table)} ${curB}</strong>`;
+    box.className = "fx-rate";
+  }
+}
+
 /** Transaction form fields used by quick-add and the edit modal. */
-function txFields(tx) {
+function txFields(tx, { withTransfer = false } = {}) {
   const active = activeAccounts();
   const acc = active.find((a) => a.id === Number(tx.account_id)) || active[0];
   const cur = tx.currency || acc.currency;
   const foreign = tx.currency && tx.currency !== tx.account_currency;
   return `
-    <div class="field">${typeSeg("type", tx.type)}</div>
+    <div class="field">${typeSeg("type", tx.type, { transfer: withTransfer })}</div>
     <div class="row">
       <div class="field" style="flex:1.35"><label>Amount</label>
         <div class="input-group">
@@ -500,27 +526,7 @@ function bindTxForm(root, tx, { onType } = {}) {
       const v = parseAmount(field("account_amount").value, acc);
       field("amount").value = v ? toInput(convertMinor(v, acc, cur, 1 / rate), cur) : "";
     }
-    showRate();
-  }
-
-  function showRate() {
-    const acc = account().currency, cur = currency();
-    const a = parseAmount(field("amount").value, cur);
-    const b = parseAmount(field("account_amount").value, acc);
-    const table = findRate(cur, acc);
-    if (a > 0 && b > 0) {
-      const implied = (b / 10 ** decimals(acc)) / (a / 10 ** decimals(cur));
-      const differs = table != null && Math.abs(implied / table - 1) > 0.0005;
-      rateBox.innerHTML = `Exchange rate <strong>1 ${cur} = ${fmtRate(implied)} ${acc}</strong>` +
-        (differs ? ` <span class="muted">· Settings rate ${fmtRate(table)}</span>` : "");
-      rateBox.className = "fx-rate";
-    } else if (table == null) {
-      rateBox.textContent = `No ${cur}/${acc} rate in Settings: enter both amounts.`;
-      rateBox.className = "fx-rate warn";
-    } else {
-      rateBox.innerHTML = `Settings rate <strong>1 ${cur} = ${fmtRate(table)} ${acc}</strong>`;
-      rateBox.className = "fx-rate";
-    }
+    renderRate(rateBox, field("amount").value, cur, field("account_amount").value, acc);
   }
 
   function layout() {
@@ -532,7 +538,7 @@ function bindTxForm(root, tx, { onType } = {}) {
   }
 
   bindSeg(root, "type", (v) => {
-    field("category_id").innerHTML = categoryOptions(v);
+    if (v !== "transfer") field("category_id").innerHTML = categoryOptions(v);
     if (onType) onType(v);
   });
   bindAccountPicker(root, (a) => {
@@ -580,6 +586,138 @@ function readTxFields(root) {
   };
 }
 
+/* ----------------------------------------------------------- transfer form */
+
+/** Fields for a transfer between two accounts (quick-add and edit modal). */
+function transferFields(tr, { withSeg = false } = {}) {
+  const active = activeAccounts();
+  const src = active.find((a) => a.id === Number(tr.from_account_id)) || active[0];
+  const dst = active.find((a) => a.id === Number(tr.to_account_id) && a.id !== src.id) || active.find((a) => a.id !== src.id);
+  const cross = tr.from_currency && tr.from_currency !== tr.to_currency;
+  return `
+    ${withSeg ? `<div class="field">${typeSeg("type", "transfer", { transfer: true })}</div>` : ""}
+    <div class="row">
+      <div class="field" style="flex:1.35"><label>Amount sent</label>
+        <div class="input-group">
+          <input class="amount" name="from_amount" inputmode="decimal" placeholder="0.00" autocomplete="off"
+                 value="${tr.from_amount != null ? toInput(tr.from_amount, src.currency) : ""}">
+          <span class="suffix" data-from-cur>${src.currency}</span>
+        </div></div>
+      <div class="field"><label>Date</label><input type="date" name="date" value="${tr.date}" required></div>
+    </div>
+    <div class="field"><label>From</label>${accountPickerHtml(src, { name: "from_account_id" })}</div>
+    <div class="transfer-swap"><button type="button" class="link-btn" id="tr-swap" title="Swap the two accounts">⇅ Swap</button></div>
+    <div class="field"><label>To</label>${accountPickerHtml(dst, { name: "to_account_id" })}</div>
+    <div class="fx" hidden>
+      <div class="field"><label>Amount received</label>
+        <div class="input-group">
+          <input class="amount" name="to_amount" inputmode="decimal" placeholder="0.00" autocomplete="off"
+                 value="${cross ? toInput(tr.to_amount, tr.to_currency) : ""}">
+          <span class="suffix" data-to-cur>${dst.currency}</span>
+        </div></div>
+      <div class="fx-rate"></div>
+    </div>
+    <div class="field"><label>Note <span class="muted">(optional)</span></label><input name="note" maxlength="500" value="${esc(tr.note || "")}" autocomplete="off"></div>`;
+}
+
+/**
+ * Wire a transfer form. Between accounts in different currencies an "amount received" field
+ * appears; whichever amount has not been typed yet is filled from the Settings rate table.
+ * Picking the same account on both sides swaps them. Returns { reset }.
+ */
+function bindTransferForm(root, tr, { onType } = {}) {
+  const field = (n) => root.querySelector(`[name=${n}]`);
+  const account = (n) => state.accounts.find((a) => a.id === Number(field(n).value));
+  const st = {
+    fromEdited: tr.from_amount != null,
+    toEdited: !!tr.from_currency && tr.from_currency !== tr.to_currency,
+    from: Number(field("from_account_id").value),
+    to: Number(field("to_account_id").value),
+  };
+  const rateBox = root.querySelector(".fx-rate");
+  const currencies = () => [account("from_account_id").currency, account("to_account_id").currency];
+
+  function recalc() {
+    const [cf, ct] = currencies();
+    if (cf === ct) return;
+    if (!st.fromEdited && !st.toEdited) { field("from_amount").value = ""; field("to_amount").value = ""; }
+    const rate = findRate(cf, ct);
+    if (rate != null && st.fromEdited && !st.toEdited) {
+      const v = parseAmount(field("from_amount").value, cf);
+      field("to_amount").value = v ? toInput(convertMinor(v, cf, ct, rate), ct) : "";
+    } else if (rate != null && st.toEdited && !st.fromEdited) {
+      const v = parseAmount(field("to_amount").value, ct);
+      field("from_amount").value = v ? toInput(convertMinor(v, ct, cf, 1 / rate), cf) : "";
+    }
+    renderRate(rateBox, field("from_amount").value, cf, field("to_amount").value, ct);
+  }
+
+  function layout() {
+    const [cf, ct] = currencies();
+    root.querySelector("[data-from-cur]").textContent = cf;
+    root.querySelector("[data-to-cur]").textContent = ct;
+    root.querySelector(".fx").hidden = cf === ct;
+    if (cf === ct) { field("to_amount").value = ""; st.toEdited = false; }
+    recalc();
+  }
+
+  function swap() {
+    [st.from, st.to] = [st.to, st.from];
+    fromPicker.set(st.from);
+    toPicker.set(st.to);
+    // Amounts belong to their currencies, so they swap sides too.
+    const a = field("from_amount").value, b = field("to_amount").value;
+    field("from_amount").value = b || a;
+    field("to_amount").value = b ? a : "";
+    [st.fromEdited, st.toEdited] = b ? [st.toEdited, st.fromEdited] : [st.fromEdited, false];
+    layout();
+  }
+
+  if (root.querySelector('[data-seg="type"]')) bindSeg(root, "type", (v) => { if (onType) onType(v); });
+  const fromPicker = bindAccountPicker(root, (a) => {
+    if (a.id === st.to) { swap(); return; }
+    st.from = a.id;
+    layout();
+  }, "from_account_id");
+  const toPicker = bindAccountPicker(root, (a) => {
+    if (a.id === st.from) { swap(); return; }
+    st.to = a.id;
+    layout();
+  }, "to_account_id");
+  root.querySelector("#tr-swap").addEventListener("click", swap);
+  field("from_amount").addEventListener("input", () => { st.fromEdited = field("from_amount").value.trim() !== ""; recalc(); });
+  field("to_amount").addEventListener("input", () => { st.toEdited = field("to_amount").value.trim() !== ""; recalc(); });
+  layout();
+
+  return {
+    reset() {
+      field("from_amount").value = "";
+      field("to_amount").value = "";
+      field("note").value = "";
+      st.fromEdited = st.toEdited = false;
+      layout();
+    },
+  };
+}
+
+function readTransferFields(root) {
+  const f = (n) => root.querySelector(`[name=${n}]`).value;
+  const src = activeAccounts().find((a) => a.id === Number(f("from_account_id")));
+  const dst = activeAccounts().find((a) => a.id === Number(f("to_account_id")));
+  if (!src || !dst) throw new Error("Choose both accounts");
+  if (src.id === dst.id) throw new Error("Choose two different accounts");
+  const fromAmount = parseAmount(f("from_amount"), src.currency);
+  if (!(fromAmount > 0)) throw new Error(`Enter the amount sent in ${src.currency}`);
+  const body = { from_account_id: src.id, to_account_id: dst.id, from_amount: fromAmount };
+  if (src.currency !== dst.currency) {
+    const toAmount = parseAmount(f("to_amount"), dst.currency);
+    if (!(toAmount > 0)) throw new Error(`Enter the amount received in ${dst.currency}`);
+    body.to_amount = toAmount;
+  }
+  if (!f("date")) throw new Error("Enter a date");
+  return { ...body, date: f("date"), note: f("note") || null };
+}
+
 /* ======================================================================
    Transactions
    ====================================================================== */
@@ -595,12 +733,12 @@ async function renderTransactions() {
   const f = state.txFilter;
   $view.innerHTML = `
     <div class="page-head">
-      <div><h1>Transactions</h1><p>Record and review income and expenses.</p></div>
+      <div><h1>Transactions</h1><p>Record and review income, expenses and transfers between your accounts.</p></div>
     </div>
     <div class="grid side">
       <form class="card" id="quick-add" autocomplete="off">
         <h2>Quick add</h2>
-        ${txFields({ type: state.quickType, date: today(), account_id: localStorage.getItem("lastAccount") })}
+        <div id="qa-body"></div>
         <p class="form-error" id="qa-error"></p>
         <button class="btn primary block" type="submit">Add transaction</button>
       </form>
@@ -616,18 +754,26 @@ async function renderTransactions() {
     </div>`;
 
   const qa = document.getElementById("quick-add");
-  const quick = bindTxForm(qa, {}, { onType: (v) => (state.quickType = v) });
+  mountQuickAdd(qa);
   qa.addEventListener("submit", async (e) => {
     e.preventDefault();
     const err = document.getElementById("qa-error");
+    const body = qa.querySelector("#qa-body");
     err.textContent = "";
     try {
-      const body = readTxFields(qa);
-      await api("POST", "/transactions", body);
-      localStorage.setItem("lastAccount", body.account_id);
-      quick.reset();
-      qa.querySelector("[name=amount]").focus();
-      toast("Transaction added");
+      if (state.quickType === "transfer") {
+        const data = readTransferFields(body);
+        await api("POST", "/transfers", data);
+        localStorage.setItem("lastTransfer", JSON.stringify({ from: data.from_account_id, to: data.to_account_id }));
+        toast("Transfer added");
+      } else {
+        const data = readTxFields(body);
+        await api("POST", "/transactions", data);
+        localStorage.setItem("lastAccount", data.account_id);
+        toast("Transaction added");
+      }
+      qa._form.reset();
+      body.querySelector("input.amount").focus();
       state.accounts = await api("GET", "/accounts");
       await refreshTxList();
     } catch (ex) { err.textContent = ex.message; }
@@ -649,6 +795,37 @@ async function renderTransactions() {
   await refreshTxList();
 }
 
+/** Render the quick-add form for the current kind: a transaction or a transfer. */
+function mountQuickAdd(qa) {
+  const body = qa.querySelector("#qa-body");
+  const submit = qa.querySelector("button[type=submit]");
+  const onType = (v) => {
+    const switching = (v === "transfer") !== (state.quickType === "transfer");
+    state.quickType = v;
+    if (switching) mountQuickAdd(qa);
+  };
+  qa.querySelector("#qa-error").textContent = "";
+  submit.hidden = false;
+  if (state.quickType !== "transfer") {
+    body.innerHTML = txFields({ type: state.quickType, date: today(), account_id: localStorage.getItem("lastAccount") }, { withTransfer: true });
+    qa._form = bindTxForm(body, {}, { onType });
+    submit.textContent = "Add transaction";
+  } else if (activeAccounts().length < 2) {
+    body.innerHTML = `<div class="field">${typeSeg("type", "transfer", { transfer: true })}</div>
+      <p class="muted">Transfers need at least two active accounts.</p>`;
+    bindSeg(body, "type", onType);
+    submit.hidden = true;
+  } else {
+    let last = {};
+    try { last = JSON.parse(localStorage.getItem("lastTransfer") || "{}"); } catch { /* ignore */ }
+    body.innerHTML = transferFields({ date: today(), from_account_id: last.from, to_account_id: last.to }, { withSeg: true });
+    qa._form = bindTransferForm(body, {}, { onType });
+    submit.textContent = "Add transfer";
+  }
+}
+
+const TRANSFER_BADGE = { color: "#64748b", icon: "transfer" };
+
 let txRequest = 0;
 async function refreshTxList() {
   const f = state.txFilter;
@@ -656,58 +833,109 @@ async function refreshTxList() {
   if (f.period.from) qs.set("date_from", f.period.from);
   if (f.period.to) qs.set("date_to", f.period.to);
   if (f.account_id) qs.set("account_id", f.account_id);
-  if (f.category_id) qs.set("category_id", f.category_id);
+  const txQs = new URLSearchParams(qs);
+  if (f.category_id) txQs.set("category_id", f.category_id);
   const req = ++txRequest; // ignore responses that arrive after a newer request (fast arrow clicks)
-  const txs = await api("GET", "/transactions?" + qs);
+  const [txs, trs] = await Promise.all([
+    api("GET", "/transactions?" + txQs),
+    f.category_id ? [] : api("GET", "/transfers?" + qs), // transfers have no category
+  ]);
   const box = document.getElementById("tx-list");
   if (!box || req !== txRequest) return;
-  if (!txs.length) {
+  const rows = [...txs.map((t) => ({ kind: "tx", ...t })), ...trs.map((t) => ({ kind: "tr", ...t }))]
+    .sort((a, b) => b.date.localeCompare(a.date) || b.id - a.id);
+  if (!rows.length) {
     box.innerHTML = `<div class="empty"><strong>No transactions</strong>Nothing matches these filters${f.period.kind === "all" ? "" : " for " + esc(periodLabel(f.period))}.</div>`;
     return;
   }
+
   // Net of the visible list, per account currency (what actually moved on the accounts).
+  // With an account filter only that account's side of a transfer counts; without one,
+  // both sides count, so same-currency transfers cancel out.
+  const only = f.account_id ? Number(f.account_id) : null;
   const totals = {};
-  for (const t of txs) {
-    totals[t.account_currency] = (totals[t.account_currency] || 0) + (t.type === "income" ? t.account_amount : -t.account_amount);
+  const add = (cur, v) => { totals[cur] = (totals[cur] || 0) + v; };
+  for (const r of rows) {
+    if (r.kind === "tx") add(r.account_currency, r.type === "income" ? r.account_amount : -r.account_amount);
+    else {
+      if (!only || only === r.from_account_id) add(r.from_currency, -r.from_amount);
+      if (!only || only === r.to_account_id) add(r.to_currency, r.to_amount);
+    }
   }
+  const nTx = txs.length, nTr = trs.length;
+  const countText = [nTx ? `${nTx} transaction${nTx === 1 ? "" : "s"}` : "", nTr ? `${nTr} transfer${nTr === 1 ? "" : "s"}` : ""].filter(Boolean).join(" · ");
+
+  const txRow = (t) => {
+    const sign = t.type === "income" ? "+" : "−";
+    const foreign = t.currency !== t.account_currency;
+    return `
+      <tr>
+        <td class="date">${fmtDate(t.date)}</td>
+        <td><div class="cat-cell">${catIcon({ color: t.category_color, icon: t.category_icon })}
+            <div><div class="cat-name">${esc(t.category_name)}</div>${t.note ? `<div class="note">${esc(t.note)}</div>` : ""}</div></div></td>
+        <td><span class="acc-cell">${accIcon({ color: t.account_color, icon: t.account_icon }, "sm")}${esc(t.account_name)}</span></td>
+        <td class="num ${t.type === "income" ? "pos" : "neg"}">${sign}${fmt(t.amount, t.currency)}
+          ${foreign ? `<div class="fx-sub" title="Charged to the account">${sign}${fmt(t.account_amount, t.account_currency)}</div>` : ""}</td>
+        <td class="actions">${t.account_archived
+          ? `<span class="badge" title="Restore the account to change its transactions">archived</span>`
+          : `<button class="link-btn" data-edit="${t.id}">Edit</button>
+          <button class="link-btn del" data-del="${t.id}">Delete</button>`}
+        </td>
+      </tr>`;
+  };
+  const trRow = (t) => {
+    const cross = t.from_currency !== t.to_currency;
+    // Seen from a filtered account, a transfer is money in (+) or out (−); otherwise neutral.
+    let cls = "transfer-amt", sign = "", main = fmt(t.from_amount, t.from_currency), sub = cross ? fmt(t.to_amount, t.to_currency) : "", subTitle = "Received";
+    if (only === t.to_account_id) { cls = "pos"; sign = "+"; [main, sub, subTitle] = [fmt(t.to_amount, t.to_currency), cross ? fmt(t.from_amount, t.from_currency) : "", "Sent"]; }
+    else if (only === t.from_account_id) { cls = "neg"; sign = "−"; }
+    const frozen = t.from_account_archived || t.to_account_archived;
+    return `
+      <tr class="transfer-row">
+        <td class="date">${fmtDate(t.date)}</td>
+        <td><div class="cat-cell">${catIcon(TRANSFER_BADGE)}
+            <div><div class="cat-name">Transfer</div>${t.note ? `<div class="note">${esc(t.note)}</div>` : ""}</div></div></td>
+        <td><div class="acc-cell">${accIcon({ color: t.from_account_color, icon: t.from_account_icon }, "sm")}${esc(t.from_account_name)}</div>
+            <div class="acc-cell tr-to"><span class="tr-arrow" aria-label="to">→</span>${accIcon({ color: t.to_account_color, icon: t.to_account_icon }, "sm")}${esc(t.to_account_name)}</div></td>
+        <td class="num ${cls}">${sign}${main}${sub ? `<div class="fx-sub" title="${subTitle}">${subTitle.toLowerCase()} ${sub}</div>` : ""}</td>
+        <td class="actions">${frozen
+          ? `<span class="badge" title="Restore the archived account to change this transfer">archived</span>`
+          : `<button class="link-btn" data-tedit="${t.id}">Edit</button>
+          <button class="link-btn del" data-tdel="${t.id}">Delete</button>`}
+        </td>
+      </tr>`;
+  };
+
   box.innerHTML = `
     <div class="table-wrap"><table>
       <thead><tr><th>Date</th><th>Category</th><th>Account</th><th class="num">Amount</th><th></th></tr></thead>
-      <tbody>${txs.map((t) => {
-        const sign = t.type === "income" ? "+" : "−";
-        const foreign = t.currency !== t.account_currency;
-        return `
-        <tr>
-          <td class="date">${fmtDate(t.date)}</td>
-          <td><div class="cat-cell">${catIcon({ color: t.category_color, icon: t.category_icon })}
-              <div><div class="cat-name">${esc(t.category_name)}</div>${t.note ? `<div class="note">${esc(t.note)}</div>` : ""}</div></div></td>
-          <td><span class="acc-cell">${accIcon({ color: t.account_color, icon: t.account_icon }, "sm")}${esc(t.account_name)}</span></td>
-          <td class="num ${t.type === "income" ? "pos" : "neg"}">${sign}${fmt(t.amount, t.currency)}
-            ${foreign ? `<div class="fx-sub" title="Charged to the account">${sign}${fmt(t.account_amount, t.account_currency)}</div>` : ""}</td>
-          <td class="actions">${t.account_archived
-            ? `<span class="badge" title="Restore the account to change its transactions">archived</span>`
-            : `<button class="link-btn" data-edit="${t.id}">Edit</button>
-            <button class="link-btn del" data-del="${t.id}">Delete</button>`}
-          </td>
-        </tr>`;
-      }).join("")}
-      </tbody>
-      <tfoot><tr><td colspan="3" class="muted">${txs.length} transaction${txs.length === 1 ? "" : "s"} · net</td>
-        <td class="num">${Object.entries(totals).map(([c, v]) => `<div class="${v >= 0 ? "pos" : "neg"}">${fmt(v, c, { sign: true })}</div>`).join("")}</td><td></td></tr></tfoot>
+      <tbody>${rows.map((r) => (r.kind === "tx" ? txRow(r) : trRow(r))).join("")}</tbody>
+      <tfoot><tr><td colspan="3" class="muted">${countText} · net</td>
+        <td class="num">${Object.entries(totals).map(([c, v]) => `<div class="${v > 0 ? "pos" : v < 0 ? "neg" : "muted"}">${fmt(v, c, { sign: true })}</div>`).join("")}</td><td></td></tr></tfoot>
     </table></div>`;
 
+  const afterChange = async (message) => {
+    toast(message);
+    state.accounts = await api("GET", "/accounts");
+    refreshTxList();
+  };
   box.querySelectorAll("[data-edit]").forEach((b) => b.addEventListener("click", () => {
     editTransaction(txs.find((t) => t.id === Number(b.dataset.edit)));
   }));
   box.querySelectorAll("[data-del]").forEach((b) => b.addEventListener("click", async () => {
     const t = txs.find((x) => x.id === Number(b.dataset.del));
     if (!(await confirmDialog("Delete transaction?", `${t.category_name}: ${fmt(t.amount, t.currency)} on ${fmtDate(t.date)}. This cannot be undone.`))) return;
-    try {
-      await api("DELETE", `/transactions/${t.id}`);
-      toast("Transaction deleted");
-      state.accounts = await api("GET", "/accounts");
-      refreshTxList();
-    } catch (ex) { toast(ex.message, true); }
+    try { await api("DELETE", `/transactions/${t.id}`); afterChange("Transaction deleted"); }
+    catch (ex) { toast(ex.message, true); }
+  }));
+  box.querySelectorAll("[data-tedit]").forEach((b) => b.addEventListener("click", () => {
+    editTransfer(trs.find((t) => t.id === Number(b.dataset.tedit)));
+  }));
+  box.querySelectorAll("[data-tdel]").forEach((b) => b.addEventListener("click", async () => {
+    const t = trs.find((x) => x.id === Number(b.dataset.tdel));
+    if (!(await confirmDialog("Delete transfer?", `${fmt(t.from_amount, t.from_currency)} from ${t.from_account_name} to ${t.to_account_name} on ${fmtDate(t.date)}. This cannot be undone.`))) return;
+    try { await api("DELETE", `/transfers/${t.id}`); afterChange("Transfer deleted"); }
+    catch (ex) { toast(ex.message, true); }
   }));
 }
 
@@ -725,12 +953,27 @@ function editTransaction(tx) {
   });
 }
 
+function editTransfer(tr) {
+  modal.open({
+    title: "Edit transfer",
+    body: transferFields(tr),
+    onOpen: (form) => bindTransferForm(form, tr),
+    onSubmit: async (form) => {
+      await api("PUT", `/transfers/${tr.id}`, readTransferFields(form));
+      toast("Transfer updated");
+      state.accounts = await api("GET", "/accounts");
+      refreshTxList();
+    },
+  });
+}
+
 /* ======================================================================
    Accounts
    ====================================================================== */
 
 /** Icon library (24×24 stroke paths) shared by accounts and categories. */
 const ICON_PATHS = {
+  transfer: `<path d="M4 8h15l-4-4M20 16H5l4 4"/>`,
   wallet: `<path d="M3 7h15a3 3 0 0 1 3 3v7a3 3 0 0 1-3 3H6a3 3 0 0 1-3-3V7z"/><path d="M3 7l12-4v4"/><circle cx="16.5" cy="13.5" r="1.2"/>`,
   bank: `<path d="M3 10l9-6 9 6"/><path d="M5 10v8M9.5 10v8M14.5 10v8M19 10v8"/><path d="M3 21h18"/>`,
   card: `<rect x="2.5" y="5" width="19" height="14" rx="2.5"/><path d="M2.5 10h19M6.5 15h4"/>`,

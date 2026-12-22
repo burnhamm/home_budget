@@ -495,3 +495,82 @@ def test_budgets_removed_with_category_or_type_change(client):
     client.put(f"/api/budgets/2026-11/{cid}", json={"amount": 100})
     assert client.delete(f"/api/categories/{cid}").status_code == 204
     assert all(c["name"] != "Hobby" for c in client.get("/api/budgets?month=2026-11").json()["categories"])
+
+
+# --------------------------------------------------------------- transfers
+
+def transfer(client, src, dst, amount, to_amount=None, date="2026-11-10", note=None):
+    body = {"date": date, "from_account_id": src, "to_account_id": dst, "from_amount": amount, "note": note}
+    if to_amount is not None:
+        body["to_amount"] = to_amount
+    return client.post("/api/transfers", json=body)
+
+
+def test_transfer_moves_money_between_accounts(client):
+    a = make_account(client, "Main", balance=100000)
+    b = make_account(client, "Savings", balance=0)
+    r = transfer(client, a["id"], b["id"], 25000, note="  monthly saving ")
+    assert r.status_code == 201
+    t = r.json()
+    assert (t["from_amount"], t["to_amount"], t["from_currency"], t["to_currency"], t["note"]) == \
+        (25000, 25000, "EUR", "EUR", "monthly saving")
+    assert account(client, a["id"])["balance"] == 75000
+    assert account(client, b["id"])["balance"] == 25000
+    # counts as account activity: locks currency and prevents deletion
+    assert account(client, b["id"])["transaction_count"] == 1
+    assert client.delete(f"/api/accounts/{b['id']}").status_code == 409
+    # not income or expense
+    s = client.get("/api/summary?month=2026-11").json()
+    assert s["converted"] == {"income": 0, "expense": 0, "net": 0}
+
+
+def test_transfer_between_currencies(client):
+    eur = make_account(client, "EUR acc", balance=100000)
+    pln = make_account(client, "PLN acc", "PLN", balance=0)
+    assert transfer(client, eur["id"], pln["id"], 10000).status_code == 422             # to_amount required
+    t = transfer(client, eur["id"], pln["id"], 10000, to_amount=42700).json()
+    assert (t["from_currency"], t["to_currency"], t["to_amount"]) == ("EUR", "PLN", 42700)
+    assert account(client, eur["id"])["balance"] == 90000
+    assert account(client, pln["id"])["balance"] == 42700
+
+
+def test_transfer_validation(client):
+    a = make_account(client, "A")
+    b = make_account(client, "B")
+    assert transfer(client, a["id"], a["id"], 100).status_code == 422                  # same account
+    assert transfer(client, a["id"], b["id"], 0).status_code == 422
+    assert transfer(client, a["id"], b["id"], 100, to_amount=90).status_code == 422     # same currency mismatch
+    assert transfer(client, a["id"], 999, 100).status_code == 404
+
+
+def test_transfer_update_delete_and_filters(client):
+    a = make_account(client, "A", balance=1000)
+    b = make_account(client, "B")
+    c = make_account(client, "C")
+    t = transfer(client, a["id"], b["id"], 300, date="2026-11-05").json()
+    transfer(client, b["id"], c["id"], 100, date="2026-12-01")
+    body = {"date": "2026-11-06", "from_account_id": a["id"], "to_account_id": c["id"], "from_amount": 400}
+    r = client.put(f"/api/transfers/{t['id']}", json=body).json()
+    assert (r["to_account_id"], r["to_amount"], r["date"]) == (c["id"], 400, "2026-11-06")
+    assert [account(client, x["id"])["balance"] for x in (a, b, c)] == [600, -100, 500]
+
+    ids = lambda q: [x["id"] for x in client.get("/api/transfers?" + q).json()]
+    assert len(ids(f"account_id={b['id']}")) == 1                                       # either side
+    assert len(ids("date_from=2026-12-01")) == 1
+    assert len(ids("")) == 2
+
+    assert client.delete(f"/api/transfers/{t['id']}").status_code == 204
+    assert account(client, a["id"])["balance"] == 1000
+    assert client.delete(f"/api/transfers/{t['id']}").status_code == 404
+
+
+def test_transfer_with_archived_account_is_blocked(client):
+    a = make_account(client, "A")
+    b = make_account(client, "B")
+    t = transfer(client, a["id"], b["id"], 100).json()
+    client.put(f"/api/accounts/{b['id']}/archived", json={"archived": True})
+    assert transfer(client, a["id"], b["id"], 100).status_code == 409
+    body = {"date": "2026-11-06", "from_account_id": a["id"], "to_account_id": b["id"], "from_amount": 5}
+    assert client.put(f"/api/transfers/{t['id']}", json=body).status_code == 409
+    assert client.delete(f"/api/transfers/{t['id']}").status_code == 409
+    assert client.get("/api/transfers").json()[0]["to_account_archived"] is True
