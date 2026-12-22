@@ -55,7 +55,7 @@ def main() -> None:
     rnd = random.Random(42)
     today = dt.date.today()
     rows = []
-    for back in range(7):
+    for back in range(30):  # about 2½ years of history
         y, m = today.year, today.month - back
         while m < 1:
             y, m = y - 1, m + 12

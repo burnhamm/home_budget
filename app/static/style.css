@@ -493,3 +493,8 @@ td .fx-sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
   .budget-overview .bo-figs { grid-template-columns: 1fr; }
   .brow .bhead { flex-direction: column; gap: 2px; }
 }
+
+/* ---------- summary: change vs previous period */
+.stat .hint.vs { font-weight: 600; }
+.stat .hint.vs.good { color: var(--income); }
+.stat .hint.vs.bad { color: var(--expense); }

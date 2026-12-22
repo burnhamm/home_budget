@@ -224,7 +224,7 @@ def test_summary_converts_and_flags_missing_rates(client):
     groceries = next(c for c in s["categories"] if c["name"] == "Groceries")
     assert groceries["amount_base"] == 20000 and groceries["missing_rates"] == ["USD"]
     assert {p["currency"] for p in s["per_currency"]} == {"EUR", "PLN", "USD"}
-    nov = next(t for t in s["trend"] if t["month"] == "2026-11")
+    nov = next(t for t in s["trend"] if t["key"] == "2026-11")
     assert nov["missing_rates"] == ["USD"]
 
     client.post("/api/rates", json={"from_currency": "USD", "to_currency": "EUR", "rate": 0.9})
@@ -234,7 +234,32 @@ def test_summary_converts_and_flags_missing_rates(client):
 
 def test_summary_trend_months(client):
     s = client.get("/api/summary?month=2026-02&months=4").json()
-    assert [t["month"] for t in s["trend"]] == ["2025-11", "2025-12", "2026-01", "2026-02"]
+    assert (s["period"], s["key"]) == ("month", "2026-02")
+    assert [t["key"] for t in s["trend"]] == ["2025-11", "2025-12", "2026-01", "2026-02"]
+
+
+def test_summary_year(client):
+    acc = make_account(client)
+    salary, groc = cat_id(client, "Salary"), cat_id(client, "Groceries")
+    add_tx(client, acc["id"], salary, "income", 100000, date="2026-01-01")
+    add_tx(client, acc["id"], groc, "expense", 3000, date="2026-12-31")
+    add_tx(client, acc["id"], groc, "expense", 2000, date="2025-06-15")
+    add_tx(client, acc["id"], groc, "expense", 999, date="2027-01-01")             # next year: excluded
+
+    s = client.get("/api/summary?year=2026&years=3").json()
+    assert (s["period"], s["key"]) == ("year", "2026")
+    assert s["converted"] == {"income": 100000, "expense": 3000, "net": 97000}
+    assert {c["name"]: c["amount_base"] for c in s["categories"]} == {"Salary": 100000, "Groceries": 3000}
+    assert s["categories"][0]["icon"]
+    assert [(t["key"], t["income"], t["expense"]) for t in s["trend"]] == \
+        [("2024", 0, 0), ("2025", 0, 2000), ("2026", 100000, 3000)]
+    assert len(client.get("/api/summary?year=2026").json()["trend"]) == 5               # default 5 years
+
+
+def test_summary_period_validation(client):
+    assert client.get("/api/summary?year=26").status_code == 422
+    assert client.get("/api/summary?year=2026&month=2026-01").status_code == 422
+    assert client.get("/api/summary?year=2026&years=0").status_code == 422
 
 
 def test_rate_validation(client):

@@ -13,7 +13,9 @@ const state = {
   txFilter: { account_id: "", category_id: "", period: makePeriod("month") },
   quickType: "expense",
   budgetMonth: currentMonth(),
+  summaryPeriod: "month",   // or "year"
   summaryMonth: currentMonth(),
+  summaryYear: String(new Date().getFullYear()),
   summaryMode: "converted", // or "per-currency"
   summaryCurrency: null,
 };
@@ -1171,9 +1173,19 @@ const ICONS = {
   warn: `<svg viewBox="0 0 24 24"><path d="M12 3l10 18H2L12 3z"/><path d="M12 10v5M12 18v.01"/></svg>`,
 };
 
+/** Label for a summary period key: "October 2026" for a month, "2026" for a year. */
+function summaryLabel(key, short = false) {
+  return key.length === 4 ? key : monthLabel(key, !short);
+}
+
 async function renderSummary() {
-  const s = await api("GET", `/summary?month=${state.summaryMonth}&months=6`);
+  const yearly = state.summaryPeriod === "year";
+  const s = await api("GET", yearly ? `/summary?year=${state.summaryYear}&years=5` : `/summary?month=${state.summaryMonth}&months=6`);
+  if (location.hash.slice(1) !== "summary") return; // user moved on while loading
   const base = s.base_currency;
+  const label = summaryLabel(s.key);
+  const thisPeriod = yearly ? "this year" : "this month";
+  const nowKey = yearly ? String(new Date().getFullYear()) : currentMonth();
   const currenciesInMonth = s.per_currency.map((p) => p.currency);
   const trendCurrencies = [...new Set(s.trend.flatMap((t) => t.per_currency.map((p) => p.currency)))].sort();
   const allCurrencies = [...new Set([...currenciesInMonth, ...trendCurrencies])].sort();
@@ -1185,9 +1197,9 @@ async function renderSummary() {
   let warning = "";
   if (converted && (s.missing_rates.length || trendMissing.length)) {
     const items = s.unconverted.map((u) =>
-      `<li><strong>${u.currency}</strong>: ${u.count} transaction${u.count === 1 ? "" : "s"} this month (income ${fmt(u.income, u.currency)}, expenses ${fmt(u.expense, u.currency)}) are <strong>not included</strong> in the ${base} totals.</li>`);
+      `<li><strong>${u.currency}</strong>: ${u.count} transaction${u.count === 1 ? "" : "s"} ${thisPeriod} (income ${fmt(u.income, u.currency)}, expenses ${fmt(u.expense, u.currency)}) are <strong>not included</strong> in the ${base} totals.</li>`);
     const otherMonths = trendMissing.filter((c) => !s.missing_rates.includes(c));
-    if (otherMonths.length) items.push(`<li>Trend months marked <strong>!</strong> exclude ${otherMonths.join(", ")} amounts.</li>`);
+    if (otherMonths.length) items.push(`<li>Trend ${yearly ? "years" : "months"} marked <strong>!</strong> exclude ${otherMonths.join(", ")} amounts.</li>`);
     warning = `<div class="warning">${ICONS.warn}<div>
       <strong>Missing exchange rate${trendMissing.length + s.missing_rates.length > 1 ? "s" : ""} to ${base}.</strong>
       The converted totals below are incomplete.
@@ -1202,7 +1214,7 @@ async function renderSummary() {
     cur = base;
     stats = s.converted;
     cats = s.categories.filter((c) => c.type === "expense").map((c) => ({ ...c, value: c.amount_base }));
-    trend = s.trend.map((t) => ({ month: t.month, income: t.income, expense: t.expense, net: t.net, flagged: t.missing_rates.length > 0 }));
+    trend = s.trend.map((t) => ({ key: t.key, income: t.income, expense: t.expense, net: t.net, flagged: t.missing_rates.length > 0 }));
   } else {
     cur = state.summaryCurrency;
     const p = s.per_currency.find((x) => x.currency === cur) || { income: 0, expense: 0, net: 0 };
@@ -1210,27 +1222,45 @@ async function renderSummary() {
     cats = s.categories.filter((c) => c.type === "expense" && c.per_currency[cur]).map((c) => ({ ...c, value: c.per_currency[cur], missing_rates: [] }));
     trend = s.trend.map((t) => {
       const p = t.per_currency.find((x) => x.currency === cur) || { income: 0, expense: 0, net: 0 };
-      return { month: t.month, income: p.income, expense: p.expense, net: p.net, flagged: false };
+      return { key: t.key, income: p.income, expense: p.expense, net: p.net, flagged: false };
     });
   }
   const incomeCats = converted
     ? s.categories.filter((c) => c.type === "income").map((c) => ({ ...c, value: c.amount_base }))
     : s.categories.filter((c) => c.type === "income" && c.per_currency[cur]).map((c) => ({ ...c, value: c.per_currency[cur], missing_rates: [] }));
 
-  const incompleteHint = converted && !s.complete ? `<div class="hint" style="color:var(--warn-text)">excludes ${s.missing_rates.join(", ")}</div>` : `<div class="hint">${monthLabel(s.month)}</div>`;
+  const incompleteHint = converted && !s.complete ? `<div class="hint" style="color:var(--warn-text)">excludes ${s.missing_rates.join(", ")}</div>` : `<div class="hint">${label}</div>`;
+  // Change against the previous period (the trend's second-to-last entry).
+  const prev = trend.length > 1 ? trend[trend.length - 2] : null;
+  const vsPrev = (field, goodWhenUp) => {
+    if (!prev || !prev[field]) return "";
+    const change = (stats[field] - prev[field]) / prev[field];
+    const rounded = Math.round(change * 100);
+    const tone = rounded === 0 ? "" : (goodWhenUp ? change > 0 : change < 0) ? "good" : "bad";
+    const pct = Math.abs(change) >= 10 ? "×" + (stats[field] / prev[field]).toFixed(1)
+      : rounded === 0 ? "±0%" : `${rounded > 0 ? "+" : "−"}${Math.abs(rounded)}%`;
+    const notes = [s.key === nowKey ? "so far" : "", prev.flagged ? "incomplete" : ""].filter(Boolean).join(", ");
+    return `<div class="hint vs ${tone}">${pct} vs ${summaryLabel(prev.key)}${notes ? ` (${notes})` : ""}</div>`;
+  };
 
   $view.innerHTML = `
     <div class="page-head">
-      <div><h1>Budget summary</h1><p>${converted ? `All amounts converted to <strong>${base}</strong> with your exchange rates.` : "Totals per currency, without conversion."}</p></div>
+      <div><h1>Summary</h1><p>${converted ? `All amounts converted to <strong>${base}</strong> with your exchange rates.` : "Totals per currency, without conversion."}</p></div>
       <div class="summary-controls">
         <div class="seg" data-seg="mode">
           <button type="button" data-v="converted" class="${converted ? "on" : ""}">In ${base}</button>
           <button type="button" data-v="per-currency" class="${converted ? "" : "on"}">Per currency</button>
         </div>
-        <div class="month-nav">
-          <button class="icon-btn" id="m-prev" title="Previous month">‹</button>
-          <input type="month" id="m-pick" value="${s.month}">
-          <button class="icon-btn" id="m-next" title="Next month">›</button>
+        <div class="seg" data-seg="speriod">
+          <button type="button" data-v="month" class="${yearly ? "" : "on"}">Month</button>
+          <button type="button" data-v="year" class="${yearly ? "on" : ""}">Year</button>
+        </div>
+        <div class="period">
+          <button type="button" class="icon-btn" id="m-prev" title="Previous ${yearly ? "year" : "month"}" aria-label="Previous ${yearly ? "year" : "month"}">‹</button>
+          <button type="button" class="period-btn" id="m-now" title="${s.key === nowKey ? `Current ${yearly ? "year" : "month"}` : `Back to the current ${yearly ? "year" : "month"}`}" ${s.key === nowKey ? "disabled" : ""}>
+            <svg viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="15" rx="2"/><path d="M3.5 10h17M8 3v4M16 3v4"/></svg>
+            <span>${label}</span></button>
+          <button type="button" class="icon-btn" id="m-next" title="Next ${yearly ? "year" : "month"}" aria-label="Next ${yearly ? "year" : "month"}">›</button>
         </div>
       </div>
     </div>
@@ -1239,36 +1269,57 @@ async function renderSummary() {
       ${allCurrencies.map((c) => `<button type="button" data-v="${c}" class="${c === cur ? "on" : ""}">${c}</button>`).join("")}</div>` : ""}
     <div class="grid cols-3">
       <div class="card stat"><div class="label"><span class="ico in">${ICONS.in}</span>Income</div>
-        <div class="value pos">${fmt(stats.income, cur)}</div>${incompleteHint}</div>
+        <div class="value pos">${fmt(stats.income, cur)}</div>${incompleteHint}${vsPrev("income", true)}</div>
       <div class="card stat"><div class="label"><span class="ico out">${ICONS.out}</span>Expenses</div>
-        <div class="value neg">${fmt(stats.expense, cur)}</div>${incompleteHint}</div>
+        <div class="value neg">${fmt(stats.expense, cur)}</div>${incompleteHint}${vsPrev("expense", false)}</div>
       <div class="card stat"><div class="label"><span class="ico net">${ICONS.net}</span>Net result</div>
         <div class="value ${stats.net >= 0 ? "pos" : "neg"}">${fmt(stats.net, cur, { sign: true })}</div>
         <div class="hint">${stats.income ? `Saved ${Math.round((stats.net / stats.income) * 100)}% of income` : incompleteHint.replace(/<\/?div[^>]*>/g, "")}</div></div>
     </div>
     <div class="grid cols-2 mt">
-      <div class="card"><h2>Spending by category<span class="sub">${monthLabel(s.month)}</span></h2>${donut(cats, cur)}</div>
-      <div class="card"><h2>Trend<span class="sub">last ${trend.length} months · ${cur}</span></h2>${trendChart(trend, cur, s.month)}</div>
+      <div class="card"><h2>Spending by category<span class="sub">${label}</span></h2>${donut(cats, cur)}</div>
+      <div class="card"><h2>Trend<span class="sub">last ${trend.length} ${yearly ? "years" : "months"} · ${cur}</span></h2>${trendChart(trend, cur, s.key)}</div>
     </div>
     <div class="grid cols-2 mt">
-      <div class="card"><h2>Income by category<span class="sub">${monthLabel(s.month)}</span></h2>${barList(incomeCats, cur)}</div>
-      <div class="card flush"><h2>Per-currency totals<span class="sub">${monthLabel(s.month)}</span></h2>
+      <div class="card"><h2>Income by category<span class="sub">${label}</span></h2>${barList(incomeCats, cur)}</div>
+      <div class="card flush"><h2>Per-currency totals<span class="sub">${label}</span></h2>
         ${s.per_currency.length ? `<div class="table-wrap"><table style="margin-top:12px">
           <thead><tr><th>Currency</th><th class="num">Income</th><th class="num">Expenses</th><th class="num">Net</th></tr></thead>
           <tbody>${s.per_currency.map((p) => `<tr>
             <td><span class="badge">${p.currency}</span> ${s.missing_rates.includes(p.currency) ? `<span style="color:var(--warn-text);font-size:12px">no rate to ${base}</span>` : ""}</td>
             <td class="num pos">${fmt(p.income, p.currency)}</td><td class="num neg">${fmt(p.expense, p.currency)}</td>
             <td class="num ${p.net >= 0 ? "pos" : "neg"}">${fmt(p.net, p.currency, { sign: true })}</td></tr>`).join("")}</tbody></table></div>`
-          : `<div class="empty">No transactions this month.</div>`}
+          : `<div class="empty">No transactions ${thisPeriod}.</div>`}
       </div>
     </div>`;
 
   bindSeg($view, "mode", (v) => { state.summaryMode = v; renderSummary(); });
   if ($view.querySelector('[data-seg="cur"]')) bindSeg($view, "cur", (v) => { state.summaryCurrency = v; renderSummary(); });
-  document.getElementById("m-prev").addEventListener("click", () => { state.summaryMonth = shiftMonth(state.summaryMonth, -1); renderSummary(); });
-  document.getElementById("m-next").addEventListener("click", () => { state.summaryMonth = shiftMonth(state.summaryMonth, 1); renderSummary(); });
-  document.getElementById("m-pick").addEventListener("change", (e) => { if (e.target.value) { state.summaryMonth = e.target.value; renderSummary(); } });
+  bindSeg($view, "speriod", (v) => {
+    if (v === "year") {
+      state.summaryYear = state.summaryMonth.slice(0, 4);           // keep the year you were looking at
+    } else if (state.summaryMonth.slice(0, 4) !== state.summaryYear) {
+      // Coming back from another year: its current month, or December of a past/future year.
+      state.summaryMonth = state.summaryYear === currentMonth().slice(0, 4) ? currentMonth() : `${state.summaryYear}-12`;
+    }
+    state.summaryPeriod = v;
+    renderSummary();
+  });
+  const step = (dir) => {
+    if (yearly) state.summaryYear = String(Number(state.summaryYear) + dir);
+    else state.summaryMonth = shiftMonth(state.summaryMonth, dir);
+    renderSummary();
+  };
+  document.getElementById("m-prev").addEventListener("click", () => step(-1));
+  document.getElementById("m-next").addEventListener("click", () => step(1));
+  document.getElementById("m-now").addEventListener("click", () => {
+    if (yearly) state.summaryYear = nowKey; else state.summaryMonth = nowKey;
+    renderSummary();
+  });
 }
+
+/** Shrink the donut's centre label so long totals stay inside the ring. */
+function donutFont(text) { return text.length <= 11 ? 17 : text.length <= 14 ? 14 : 12; }
 
 function donut(cats, cur) {
   cats = cats.filter((c) => c.value > 0).sort((a, b) => b.value - a.value);
@@ -1291,7 +1342,7 @@ function donut(cats, cur) {
   return `<div class="donut-wrap">
     <svg class="donut" viewBox="0 0 210 210">${paths}
       <text x="${cx}" y="${cy - 6}" text-anchor="middle" class="center-label">Total</text>
-      <text x="${cx}" y="${cy + 16}" text-anchor="middle" class="center-value">${fmt(total, cur)}</text>
+      <text x="${cx}" y="${cy + 16}" text-anchor="middle" class="center-value" style="font-size:${donutFont(fmt(total, cur))}px">${fmt(total, cur)}</text>
     </svg>
     <div class="legend">${cats.map((c) => `
       <div class="item"><span class="chip"><span class="dot" style="background:${c.color}"></span>${esc(c.name)}
@@ -1333,15 +1384,15 @@ function trendChart(trend, cur, selected) {
   const bars = trend.map((t, i) => {
     const cx = padL + slot * i + slot / 2;
     const hi = (v) => Math.abs(y(v) - y(0));
-    return `${t.month === selected ? `<rect class="cur-month" x="${cx - slot / 2 + 3}" y="${padT}" width="${slot - 6}" height="${H - padT - padB}" rx="8"/>` : ""}
-      <rect class="bar-in" x="${cx - bw - 1}" y="${y(Math.max(0, t.income))}" width="${bw}" height="${hi(t.income)}" rx="3"><title>${monthLabel(t.month)} income: ${fmt(t.income, cur)}</title></rect>
-      <rect class="bar-out" x="${cx + 1}" y="${y(Math.max(0, t.expense))}" width="${bw}" height="${hi(t.expense)}" rx="3"><title>${monthLabel(t.month)} expenses: ${fmt(t.expense, cur)}</title></rect>
-      <text class="axis" x="${cx}" y="${H - 10}" text-anchor="middle">${monthLabel(t.month, false)}</text>
+    return `${t.key === selected ? `<rect class="cur-month" x="${cx - slot / 2 + 3}" y="${padT}" width="${slot - 6}" height="${H - padT - padB}" rx="8"/>` : ""}
+      <rect class="bar-in" x="${cx - bw - 1}" y="${y(Math.max(0, t.income))}" width="${bw}" height="${hi(t.income)}" rx="3"><title>${summaryLabel(t.key)} income: ${fmt(t.income, cur)}</title></rect>
+      <rect class="bar-out" x="${cx + 1}" y="${y(Math.max(0, t.expense))}" width="${bw}" height="${hi(t.expense)}" rx="3"><title>${summaryLabel(t.key)} expenses: ${fmt(t.expense, cur)}</title></rect>
+      <text class="axis" x="${cx}" y="${H - 10}" text-anchor="middle">${summaryLabel(t.key, true)}</text>
       ${t.flagged ? `<text class="flag" x="${cx + bw + 6}" y="${H - 10}"><title>Incomplete: missing exchange rate</title>!</text>` : ""}`;
   }).join("");
   const pts = trend.map((t, i) => [padL + slot * i + slot / 2, y(t.net), t]);
   const line = `<polyline class="net-line" points="${pts.map(([x, yy]) => `${x},${yy}`).join(" ")}"/>` +
-    pts.map(([x, yy, t]) => `<circle class="net-dot" cx="${x}" cy="${yy}" r="4"><title>${monthLabel(t.month)} net: ${fmt(t.net, cur, { sign: true })}</title></circle>`).join("");
+    pts.map(([x, yy, t]) => `<circle class="net-dot" cx="${x}" cy="${yy}" r="4"><title>${summaryLabel(t.key)} net: ${fmt(t.net, cur, { sign: true })}</title></circle>`).join("");
   return `<svg class="chart" viewBox="0 0 ${W} ${H}">${grid}
       <line class="gridline" x1="${padL}" x2="${W - padR}" y1="${y(0)}" y2="${y(0)}" style="stroke:var(--muted);opacity:.4"/>
       ${bars}${line}</svg>

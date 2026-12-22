@@ -23,6 +23,7 @@ from .money import CURRENCIES, convert, find_rate
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 MONTH_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
+YEAR_RE = re.compile(r"^\d{4}$")
 COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 
 TxType = Literal["income", "expense"]
@@ -587,19 +588,34 @@ class _Converter:
 
 @api.get("/summary")
 def summary(
-    month: Optional[str] = Query(default=None, description="YYYY-MM, defaults to current month"),
-    months: int = Query(default=6, ge=1, le=24, description="months in the trend"),
+    month: Optional[str] = Query(default=None, description="YYYY-MM; defaults to the current month"),
+    year: Optional[str] = Query(default=None, description="YYYY; summarise a whole year instead of a month"),
+    months: int = Query(default=6, ge=1, le=24, description="months in the trend (monthly view)"),
+    years: int = Query(default=5, ge=1, le=20, description="years in the trend (annual view)"),
     conn=Depends(get_conn),
 ):
-    month = check_month(month) or dt.date.today().strftime("%Y-%m")
+    if year is not None and month is not None:
+        raise HTTPException(422, "give either month or year, not both")
+    if year is not None:
+        if not YEAR_RE.match(year):
+            raise HTTPException(422, "year must be in YYYY format")
+        period, key = "year", year
+        start, end = f"{year}-01-01", f"{int(year) + 1:04d}-01-01"
+        trend_keys = [f"{int(year) - i:04d}" for i in reversed(range(years))]
+        trend_start, bucket = f"{trend_keys[0]}-01-01", "substr(t.date, 1, 4)"
+    else:
+        period = "month"
+        key = check_month(month) or dt.date.today().strftime("%Y-%m")
+        start, end = month_bounds(key)
+        trend_keys = previous_months(key, months)
+        trend_start, bucket = month_bounds(trend_keys[0])[0], "substr(t.date, 1, 7)"
     base = base_currency(conn)
     rates = load_rates(conn)
 
-    # --- totals for the selected month, per currency
-    start, end = month_bounds(month)
+    # --- totals for the selected period, per currency
     rows = conn.execute(
         """
-        SELECT a.currency, t.type, t.category_id, c.name, c.color,
+        SELECT a.currency, t.type, t.category_id, c.name, c.color, c.icon,
                SUM(t.account_amount) AS amount, COUNT(*) AS n
         FROM transactions t
         JOIN accounts a ON a.id = t.account_id
@@ -617,14 +633,14 @@ def summary(
         per_cur[r["currency"]]["count"] += r["n"]
         cat = cats.setdefault(
             r["category_id"],
-            {"category_id": r["category_id"], "name": r["name"], "color": r["color"],
+            {"category_id": r["category_id"], "name": r["name"], "color": r["color"], "icon": r["icon"],
              "type": r["type"], "per_currency": defaultdict(int)},
         )
         cat["per_currency"][r["currency"]] += r["amount"]
 
-    month_conv = _Converter(base, rates)
-    income = month_conv.total({c: v["income"] for c, v in per_cur.items()})
-    expense = month_conv.total({c: v["expense"] for c, v in per_cur.items()})
+    period_conv = _Converter(base, rates)
+    income = period_conv.total({c: v["income"] for c, v in per_cur.items()})
+    expense = period_conv.total({c: v["expense"] for c, v in per_cur.items()})
 
     categories = []
     for cat in cats.values():
@@ -637,35 +653,33 @@ def summary(
 
     unconverted = [
         {"currency": cur, "income": v["income"], "expense": v["expense"], "count": v["count"]}
-        for cur, v in sorted(per_cur.items()) if cur in month_conv.missing
+        for cur, v in sorted(per_cur.items()) if cur in period_conv.missing
     ]
 
-    # --- trend over recent months
-    trend_months = previous_months(month, months)
-    t_start, _ = month_bounds(trend_months[0])
+    # --- trend: the selected period and the ones before it
     trend_rows = conn.execute(
-        """
-        SELECT substr(t.date, 1, 7) AS month, a.currency, t.type, SUM(t.account_amount) AS amount
+        f"""
+        SELECT {bucket} AS bucket, a.currency, t.type, SUM(t.account_amount) AS amount
         FROM transactions t JOIN accounts a ON a.id = t.account_id
         WHERE t.date >= ? AND t.date < ?
-        GROUP BY month, a.currency, t.type
+        GROUP BY bucket, a.currency, t.type
         """,
-        (t_start, end),
+        (trend_start, end),
     ).fetchall()
     trend_data: dict[str, dict[str, dict[str, int]]] = {
-        m: defaultdict(lambda: {"income": 0, "expense": 0}) for m in trend_months
+        k: defaultdict(lambda: {"income": 0, "expense": 0}) for k in trend_keys
     }
     for r in trend_rows:
-        trend_data[r["month"]][r["currency"]][r["type"]] += r["amount"]
+        trend_data[r["bucket"]][r["currency"]][r["type"]] += r["amount"]
 
     trend = []
-    for m in trend_months:
-        data = trend_data[m]
+    for k in trend_keys:
+        data = trend_data[k]
         conv = _Converter(base, rates)
         inc = conv.total({c: v["income"] for c, v in data.items()})
         exp = conv.total({c: v["expense"] for c, v in data.items()})
         trend.append({
-            "month": m,
+            "key": k,
             "income": inc,
             "expense": exp,
             "net": inc - exp,
@@ -678,11 +692,12 @@ def summary(
         })
 
     return {
-        "month": month,
+        "period": period,          # "month" or "year"
+        "key": key,                # "2026-12" or "2026"
         "base_currency": base,
         "converted": {"income": income, "expense": expense, "net": income - expense},
-        "complete": not month_conv.missing,
-        "missing_rates": sorted(month_conv.missing),
+        "complete": not period_conv.missing,
+        "missing_rates": sorted(period_conv.missing),
         "unconverted": unconverted,
         "per_currency": [
             {"currency": c, "income": v["income"], "expense": v["expense"],
