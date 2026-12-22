@@ -27,7 +27,7 @@ def main() -> None:
     n = conn.execute("SELECT COUNT(*) FROM transactions").fetchone()[0]
     if n and not args.force:
         raise SystemExit(f"{config.db_path} already has {n} transactions; use --force to wipe it")
-    conn.executescript("DELETE FROM transactions; DELETE FROM accounts; DELETE FROM exchange_rates;")
+    conn.executescript("DELETE FROM budgets; DELETE FROM transactions; DELETE FROM accounts; DELETE FROM exchange_rates;")
 
     # name: (currency, opening balance, group, colour, icon)
     accounts = {
@@ -102,6 +102,17 @@ def main() -> None:
         full_rows,
     )
     conn.execute("UPDATE accounts SET archived = 1 WHERE id = ?", (acc_ids["Old bank"],))
+    # Monthly budgets (in EUR) for the last six months, including the current one.
+    plan = {"Groceries": 60000, "Housing": 115000, "Utilities": 15000, "Eating out": 20000,
+            "Transport": 8000, "Entertainment": 7000}
+    for back in range(6):
+        y, m = today.year, today.month - back
+        while m < 1:
+            y, m = y - 1, m + 12
+        for name, amount in plan.items():
+            if name in cats:
+                conn.execute("INSERT INTO budgets (category_id, month, amount, currency) VALUES (?, ?, ?, 'EUR')",
+                             (cats[name], f"{y:04d}-{m:02d}", amount))
     conn.commit()
     conn.close()
     print(f"seeded {len(full_rows)} fake transactions into {config.db_path}")

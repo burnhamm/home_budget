@@ -344,6 +344,8 @@ def update_category(category_id: int, body: CategoryIn, conn=Depends(get_conn)):
             "UPDATE categories SET name = ?, color = ?, type = ?, icon = ? WHERE id = ?",
             (body.name, body.color, body.type, body.icon, category_id),
         )
+        if body.type != "expense":
+            conn.execute("DELETE FROM budgets WHERE category_id = ?", (category_id,))  # budgets are expense-only
         conn.commit()
     except sqlite3.IntegrityError:
         raise HTTPException(409, f"an {body.type} category named '{body.name}' already exists")
@@ -690,6 +692,148 @@ def summary(
         "categories": categories,
         "trend": trend,
     }
+
+
+# --------------------------------------------------------------------------- budgets
+
+class BudgetIn(BaseModel):
+    amount: int = Field(gt=0, description="Monthly budget, minor units of the base currency")
+
+
+def expense_category(conn: sqlite3.Connection, category_id: int) -> sqlite3.Row:
+    category = get_or_404(conn, "categories", category_id)
+    if category["type"] != "expense":
+        raise HTTPException(422, "budgets can only be set for expense categories")
+    return category
+
+
+def latest_budget_month_before(conn: sqlite3.Connection, month: str) -> Optional[str]:
+    return conn.execute("SELECT MAX(month) FROM budgets WHERE month < ?", (month,)).fetchone()[0]
+
+
+@api.get("/budgets")
+def get_budgets(
+    month: Optional[str] = Query(default=None, description="YYYY-MM, defaults to current month"),
+    conn=Depends(get_conn),
+):
+    """Every expense category with its budget (if any) and what was spent in the month,
+    both in the base currency."""
+    month = check_month(month) or dt.date.today().strftime("%Y-%m")
+    base = base_currency(conn)
+    rates = load_rates(conn)
+    start, end = month_bounds(month)
+
+    spent_by_cat: dict[int, dict[str, int]] = defaultdict(dict)
+    counts: dict[int, int] = defaultdict(int)
+    for r in conn.execute(
+        """
+        SELECT t.category_id, a.currency, SUM(t.account_amount) AS amount, COUNT(*) AS n
+        FROM transactions t JOIN accounts a ON a.id = t.account_id
+        WHERE t.type = 'expense' AND t.date >= ? AND t.date < ?
+        GROUP BY t.category_id, a.currency
+        """,
+        (start, end),
+    ):
+        spent_by_cat[r["category_id"]][r["currency"]] = r["amount"]
+        counts[r["category_id"]] += r["n"]
+
+    budgets = {
+        r["category_id"]: r
+        for r in conn.execute("SELECT category_id, amount, currency FROM budgets WHERE month = ?", (month,))
+    }
+
+    items, missing = [], set()
+    totals = {"budget": 0, "spent": 0, "unbudgeted_spent": 0}
+    categories = conn.execute(
+        "SELECT id, name, color, icon FROM categories WHERE type = 'expense' ORDER BY name COLLATE NOCASE"
+    )
+    for c in categories:
+        conv = _Converter(base, rates)
+        spent = conv.total(spent_by_cat.get(c["id"], {}))
+        b = budgets.get(c["id"])
+        budget = None
+        if b is not None:
+            rate = find_rate(rates, b["currency"], base)
+            if rate is None:
+                conv.missing.add(b["currency"])
+            else:
+                budget = convert(b["amount"], b["currency"], base, rate)
+        missing |= conv.missing
+        if b is not None:
+            totals["budget"] += budget or 0
+            totals["spent"] += spent
+        else:
+            totals["unbudgeted_spent"] += spent
+        items.append({
+            "category_id": c["id"], "name": c["name"], "color": c["color"], "icon": c["icon"],
+            "has_budget": b is not None,
+            "budget": budget,                                   # base currency, None if unconvertible
+            "budget_amount": b["amount"] if b else None,        # as stored
+            "budget_currency": b["currency"] if b else None,
+            "spent": spent,
+            "transaction_count": counts[c["id"]],
+            "missing_rates": sorted(conv.missing),
+        })
+
+    return {
+        "month": month,
+        "base_currency": base,
+        "categories": items,
+        "totals": totals,
+        "complete": not missing,
+        "missing_rates": sorted(missing),
+        # Offer to copy budgets when this month has none yet.
+        "copy_from": None if budgets else latest_budget_month_before(conn, month),
+    }
+
+
+@api.put("/budgets/{month}/{category_id}")
+def set_budget(month: str, category_id: int, body: BudgetIn, conn=Depends(get_conn)):
+    check_month(month)
+    expense_category(conn, category_id)
+    base = base_currency(conn)
+    conn.execute(
+        "INSERT INTO budgets (category_id, month, amount, currency) VALUES (?, ?, ?, ?) "
+        "ON CONFLICT(category_id, month) DO UPDATE SET amount = excluded.amount, currency = excluded.currency",
+        (category_id, month, body.amount, base),
+    )
+    conn.commit()
+    return {"category_id": category_id, "month": month, "amount": body.amount, "currency": base}
+
+
+@api.delete("/budgets/{month}/{category_id}", status_code=204)
+def delete_budget(month: str, category_id: int, conn=Depends(get_conn)):
+    check_month(month)
+    cur = conn.execute("DELETE FROM budgets WHERE month = ? AND category_id = ?", (month, category_id))
+    conn.commit()
+    if cur.rowcount == 0:
+        raise HTTPException(404, f"no budget for category {category_id} in {month}")
+
+
+@api.post("/budgets/{month}/copy")
+def copy_budgets(
+    month: str,
+    source: Optional[str] = Query(default=None, alias="from",
+                                  description="YYYY-MM; defaults to the latest earlier month with budgets"),
+    conn=Depends(get_conn),
+):
+    """Copy budgets from another month into `month`, for categories that have none there yet."""
+    check_month(month)
+    source = check_month(source) or latest_budget_month_before(conn, month)
+    if source is None:
+        raise HTTPException(404, "no earlier month has budgets to copy")
+    cur = conn.execute(
+        """
+        INSERT INTO budgets (category_id, month, amount, currency)
+        SELECT b.category_id, ?, b.amount, b.currency
+        FROM budgets b JOIN categories c ON c.id = b.category_id
+        WHERE b.month = ? AND c.type = 'expense'
+        ON CONFLICT(category_id, month) DO NOTHING
+        """,
+        (month, source),
+    )
+    conn.commit()
+    return {"month": month, "from": source, "copied": cur.rowcount}
 
 
 # --------------------------------------------------------------------------- backup

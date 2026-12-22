@@ -41,6 +41,16 @@ CREATE TABLE IF NOT EXISTS exchange_rates (
     UNIQUE (from_currency, to_currency)
 );
 
+-- Monthly budget per expense category, stored in the base currency active when it was set.
+CREATE TABLE IF NOT EXISTS budgets (
+    id          INTEGER PRIMARY KEY,
+    category_id INTEGER NOT NULL REFERENCES categories(id) ON DELETE CASCADE,
+    month       TEXT    NOT NULL,
+    amount      INTEGER NOT NULL CHECK (amount > 0),
+    currency    TEXT    NOT NULL,
+    UNIQUE (category_id, month)
+);
+
 CREATE TABLE IF NOT EXISTS settings (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL

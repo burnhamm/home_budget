@@ -12,6 +12,7 @@ const state = {
   rates: [],
   txFilter: { account_id: "", category_id: "", period: makePeriod("month") },
   quickType: "expense",
+  budgetMonth: currentMonth(),
   summaryMonth: currentMonth(),
   summaryMode: "converted", // or "per-currency"
   summaryCurrency: null,
@@ -964,6 +965,202 @@ function accountModal(acc) {
 }
 
 /* ======================================================================
+   Budget
+   ====================================================================== */
+
+function daysInMonth(month) {
+  const [y, m] = month.split("-").map(Number);
+  return new Date(y, m, 0).getDate();
+}
+
+/** Share of the month that has passed: 0 for future months, 1 for past ones. */
+function monthProgress(month) {
+  const now = currentMonth();
+  if (month < now) return 1;
+  if (month > now) return 0;
+  return new Date().getDate() / daysInMonth(month);
+}
+
+/** ok | warn | over | none, plus a short explanation for the row. */
+function budgetStatus(spent, budget, pace, isCurrent) {
+  if (budget == null) return { status: "none" };
+  if (spent > budget) return { status: "over", note: "Over budget" };
+  const ratio = budget ? spent / budget : 0;
+  if (ratio >= 1) return { status: isCurrent ? "warn" : "ok", note: "Fully used" };
+  if (isCurrent && ratio > pace + 0.05) {
+    return { status: "warn", note: `Ahead of pace: ${Math.round(ratio * 100)}% used, ${Math.round(pace * 100)}% of the month gone` };
+  }
+  if (isCurrent && ratio >= 0.9) return { status: "warn", note: "Almost used up" };
+  return { status: "ok", note: isCurrent ? "On track" : (pace === 1 ? "Within budget" : "") };
+}
+
+function budgetBar(spent, budget, status, pace, showPace) {
+  const ratio = budget ? spent / budget : 0;
+  const fill = Math.min(ratio, 1) * 100;
+  return `<div class="bbar ${status}" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(ratio * 100)}">
+      <div class="bbar-fill" style="width:${fill}%"></div>
+      ${showPace ? `<div class="bbar-pace" style="left:${pace * 100}%" title="Today: ${Math.round(pace * 100)}% of the month has passed"></div>` : ""}
+    </div>`;
+}
+
+async function renderBudget() {
+  const month = state.budgetMonth;
+  const data = await api("GET", `/budgets?month=${month}`);
+  if (month !== state.budgetMonth || location.hash.slice(1) !== "budget") return; // user moved on
+  const cur = data.base_currency;
+  const isCurrent = month === currentMonth();
+  const pace = monthProgress(month);
+  const budgeted = data.categories.filter((c) => c.has_budget);
+  const others = data.categories.filter((c) => !c.has_budget)
+    .sort((a, b) => b.spent - a.spent || a.name.localeCompare(b.name));
+  const t = data.totals;
+  const left = t.budget - t.spent;
+  const overall = budgetStatus(t.spent, budgeted.length ? t.budget : null, pace, isCurrent);
+  const daysLeft = isCurrent ? daysInMonth(month) - new Date().getDate() + 1 : 0;
+
+  let hint = "";
+  if (budgeted.length) {
+    if (left < 0) hint = `${fmt(-left, cur)} over the total budget`;
+    else if (isCurrent) hint = `${daysLeft} day${daysLeft === 1 ? "" : "s"} left · about <strong>${fmt(Math.floor(left / daysLeft), cur)}</strong> a day`;
+    else if (pace === 1) hint = `Finished ${fmt(left, cur)} under budget`;
+    else hint = "Month hasn't started yet";
+  }
+
+  const warning = data.missing_rates.length ? `<div class="warning">${ICONS.warn}<div>
+      <strong>Missing exchange rate${data.missing_rates.length > 1 ? "s" : ""} to ${cur}:</strong> ${data.missing_rates.join(", ")}.
+      Amounts in ${data.missing_rates.length > 1 ? "these currencies" : "this currency"} are <strong>not included</strong> below.
+      <a href="#settings">Add the rate in Settings</a>.</div></div>` : "";
+
+  const copyBanner = data.copy_from ? `<div class="card copy-banner">
+      <div><strong>No budgets for ${monthLabel(month)} yet.</strong>
+        <span class="muted">Start from ${monthLabel(data.copy_from)}'s budgets, then adjust.</span></div>
+      <button class="btn primary" id="copy-budgets">Copy from ${monthLabel(data.copy_from)}</button></div>` : "";
+
+  const row = (c) => {
+    const st = budgetStatus(c.spent, c.budget, pace, isCurrent);
+    const partial = c.missing_rates.length ? `<span class="warn-text" title="Excludes amounts in ${c.missing_rates.join(", ")}">⚠ partial</span>` : "";
+    if (!c.has_budget) {
+      return `<div class="brow none">
+        ${catIcon(c)}
+        <div class="bmain"><div class="bname">${esc(c.name)} ${partial}</div>
+          <div class="bsub">${c.spent ? `${fmt(c.spent, cur)} spent · no budget` : "No budget"}</div></div>
+        <div class="bside"><button class="btn ghost sm" data-set="${c.category_id}">Set budget</button></div>
+      </div>`;
+    }
+    if (c.budget == null) {
+      return `<div class="brow">
+        ${catIcon(c)}
+        <div class="bmain"><div class="bname">${esc(c.name)}</div>
+          <div class="bsub warn-text">Budget is ${fmt(c.budget_amount, c.budget_currency)}: no ${c.budget_currency} → ${cur} rate to compare it</div></div>
+        <div class="bside"><button class="link-btn" data-set="${c.category_id}">Edit</button></div>
+      </div>`;
+    }
+    const rest = c.budget - c.spent;
+    const pct = c.budget ? Math.round((c.spent / c.budget) * 100) : 0;
+    return `<div class="brow ${st.status}">
+      ${catIcon(c)}
+      <div class="bmain">
+        <div class="bhead"><span class="bname">${esc(c.name)} ${partial}</span>
+          <span class="bfig"><strong>${fmt(c.spent, cur)}</strong> of ${fmt(c.budget, cur)} <span class="muted">· ${pct}%</span></span></div>
+        ${budgetBar(c.spent, c.budget, st.status, pace, isCurrent)}
+        <div class="bsub">${st.note || ""}</div>
+      </div>
+      <div class="bside">
+        <div class="bleft ${st.status}">${rest >= 0 ? `${fmt(rest, cur)}<span>left</span>` : `${fmt(-rest, cur)}<span>over</span>`}</div>
+        <button class="link-btn" data-set="${c.category_id}">Edit</button>
+      </div>
+    </div>`;
+  };
+
+  $view.innerHTML = `
+    <div class="page-head">
+      <div><h1>Budget</h1><p>Monthly spending limits per expense category, in <strong>${cur}</strong>.</p></div>
+      <div class="period">
+        <button type="button" class="icon-btn" id="b-prev" title="Previous month" aria-label="Previous month">‹</button>
+        <button type="button" class="period-btn" id="b-now" title="${isCurrent ? "Current month" : "Back to the current month"}" ${isCurrent ? "disabled" : ""}>
+          <svg viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="15" rx="2"/><path d="M3.5 10h17M8 3v4M16 3v4"/></svg>
+          <span>${monthLabel(month)}</span></button>
+        <button type="button" class="icon-btn" id="b-next" title="Next month" aria-label="Next month">›</button>
+      </div>
+    </div>
+    ${warning}
+    ${copyBanner}
+    ${budgeted.length ? `
+    <div class="card budget-overview ${overall.status}">
+      <div class="bo-figs">
+        <div><div class="label">Budgeted</div><div class="value">${fmt(t.budget, cur)}</div></div>
+        <div><div class="label">Spent</div><div class="value">${fmt(t.spent, cur)}</div></div>
+        <div><div class="label">${left >= 0 ? "Left" : "Over"}</div><div class="value bleft ${overall.status}">${fmt(Math.abs(left), cur)}</div></div>
+      </div>
+      ${budgetBar(t.spent, t.budget, overall.status, pace, isCurrent)}
+      <div class="bo-foot"><span>${hint}</span>
+        ${isCurrent ? `<span class="pace-key"><i></i>today, ${Math.round(pace * 100)}% through the month</span>` : ""}</div>
+      ${t.unbudgeted_spent ? `<div class="bo-extra muted">Plus ${fmt(t.unbudgeted_spent, cur)} spent in categories without a budget.</div>` : ""}
+    </div>` : ""}
+    <div class="card flush mt">
+      <h2>Categories<span class="sub">${budgeted.length} of ${data.categories.length} budgeted</span></h2>
+      <div class="blist">
+        ${data.categories.length ? [...budgeted.map(row), ...others.map(row)].join("")
+          : `<div class="empty">No expense categories yet. Add some in <a href="#settings">Settings</a>.</div>`}
+      </div>
+    </div>`;
+
+  const go = (m) => { state.budgetMonth = m; renderBudget(); };
+  document.getElementById("b-prev").addEventListener("click", () => go(shiftMonth(month, -1)));
+  document.getElementById("b-next").addEventListener("click", () => go(shiftMonth(month, 1)));
+  document.getElementById("b-now").addEventListener("click", () => go(currentMonth()));
+  const copy = document.getElementById("copy-budgets");
+  if (copy) copy.addEventListener("click", async () => {
+    try {
+      const r = await api("POST", `/budgets/${month}/copy?from=${data.copy_from}`);
+      toast(`Copied ${r.copied} budget${r.copied === 1 ? "" : "s"} from ${monthLabel(r.from)}`);
+      renderBudget();
+    } catch (ex) { toast(ex.message, true); }
+  });
+  $view.querySelectorAll("[data-set]").forEach((b) => b.addEventListener("click", () =>
+    budgetModal(data, data.categories.find((c) => c.category_id === Number(b.dataset.set)))));
+}
+
+function budgetModal(data, c) {
+  const cur = data.base_currency;
+  const month = data.month;
+  const current = c.has_budget ? (c.budget ?? null) : null;
+  modal.open({
+    title: c.has_budget ? "Edit budget" : "Set budget",
+    body: `
+      <div class="acc-preview">${catIcon(c, "lg")}<div><strong>${esc(c.name)}</strong>
+        <div class="muted" style="font-size:13px">${monthLabel(month)}</div></div></div>
+      <div class="field"><label>Monthly budget</label>
+        <div class="input-group">
+          <input class="amount" name="budget" inputmode="decimal" placeholder="0.00" autocomplete="off"
+                 value="${current != null ? toInput(current, cur) : ""}">
+          <span class="suffix">${cur}</span>
+        </div></div>
+      <p class="muted hint-line" style="margin-top:0">Spent so far in ${monthLabel(month)}: <strong>${fmt(c.spent, cur)}</strong>.
+        Applies to ${monthLabel(month)} only; use “Copy from…” to carry budgets into a new month.</p>
+      ${c.has_budget ? `<button type="button" class="link-btn del" id="remove-budget">Remove budget for ${monthLabel(month)}</button>` : ""}`,
+    onOpen: (form) => {
+      const rm = form.querySelector("#remove-budget");
+      if (rm) rm.addEventListener("click", async () => {
+        try {
+          await api("DELETE", `/budgets/${month}/${c.category_id}`);
+          modal.close();
+          toast("Budget removed");
+          renderBudget();
+        } catch (ex) { document.getElementById("modal-error").textContent = ex.message; }
+      });
+    },
+    onSubmit: async (form) => {
+      const amount = parseAmount(form.querySelector("[name=budget]").value, cur);
+      if (!(amount > 0)) throw new Error("Enter a budget greater than zero");
+      await api("PUT", `/budgets/${month}/${c.category_id}`, { amount });
+      toast(`Budget for ${c.name} saved`);
+      renderBudget();
+    },
+  });
+}
+
+/* ======================================================================
    Summary
    ====================================================================== */
 
@@ -1314,7 +1511,7 @@ function rateModal(rate, suggestedFrom) {
    Router & boot
    ====================================================================== */
 
-const ROUTES = { accounts: renderAccounts, transactions: renderTransactions, summary: renderSummary, settings: renderSettings };
+const ROUTES = { accounts: renderAccounts, transactions: renderTransactions, budget: renderBudget, summary: renderSummary, settings: renderSettings };
 
 async function route() {
   const tab = location.hash.slice(1) in ROUTES ? location.hash.slice(1) : "accounts";

@@ -382,3 +382,91 @@ def test_category_icon_migration(tmp_path):
     db.init_db(path)
     icons = dict(db.connect(path).execute("SELECT name, icon FROM categories").fetchall())
     assert icons == {"Groceries": "cart", "Hobby": "tag"}
+
+
+# --------------------------------------------------------------- budgets
+
+def budget_item(client, month, name):
+    data = client.get(f"/api/budgets?month={month}").json()
+    return data, next(c for c in data["categories"] if c["name"] == name)
+
+
+def test_budget_set_spent_and_totals(client):
+    acc = make_account(client)
+    g, h = cat_id(client, "Groceries"), cat_id(client, "Housing")
+    assert client.put(f"/api/budgets/2026-11/{g}", json={"amount": 40000}).status_code == 200
+    add_tx(client, acc["id"], g, "expense", 12345, date="2026-11-03")
+    add_tx(client, acc["id"], g, "expense", 1000, date="2026-12-01")              # other month
+    add_tx(client, acc["id"], h, "expense", 90000, date="2026-11-01")             # no budget
+    add_tx(client, acc["id"], cat_id(client, "Salary"), "income", 500000, date="2026-11-01")
+
+    data, groc = budget_item(client, "2026-11", "Groceries")
+    assert (groc["has_budget"], groc["budget"], groc["spent"], groc["transaction_count"]) == (True, 40000, 12345, 1)
+    assert data["totals"] == {"budget": 40000, "spent": 12345, "unbudgeted_spent": 90000}
+    assert all(c["name"] != "Salary" for c in data["categories"])                 # expense categories only
+    # updating overwrites; deleting removes
+    client.put(f"/api/budgets/2026-11/{g}", json={"amount": 50000})
+    assert budget_item(client, "2026-11", "Groceries")[1]["budget"] == 50000
+    assert client.delete(f"/api/budgets/2026-11/{g}").status_code == 204
+    assert budget_item(client, "2026-11", "Groceries")[1]["has_budget"] is False
+    assert client.delete(f"/api/budgets/2026-11/{g}").status_code == 404
+
+
+def test_budget_validation(client):
+    g = cat_id(client, "Groceries")
+    assert client.put(f"/api/budgets/2026-11/{cat_id(client, 'Salary')}", json={"amount": 100}).status_code == 422
+    assert client.put(f"/api/budgets/2026-11/{g}", json={"amount": 0}).status_code == 422
+    assert client.put(f"/api/budgets/2026-13/{g}", json={"amount": 100}).status_code == 422
+    assert client.put(f"/api/budgets/2026-11/999", json={"amount": 100}).status_code == 404
+
+
+def test_budget_converts_spending_and_flags_missing_rate(client):
+    pln = make_account(client, "Wallet", "PLN")
+    usd = make_account(client, "US", "USD")
+    g = cat_id(client, "Groceries")
+    client.put(f"/api/budgets/2026-11/{g}", json={"amount": 50000})               # 500 EUR
+    client.post("/api/rates", json={"from_currency": "EUR", "to_currency": "PLN", "rate": 4.0})
+    add_tx(client, pln["id"], g, "expense", 40000, date="2026-11-02")             # 400 PLN = 100 EUR
+    add_tx(client, usd["id"], g, "expense", 1000, date="2026-11-02")              # no USD rate
+    data, groc = budget_item(client, "2026-11", "Groceries")
+    assert groc["spent"] == 10000 and groc["missing_rates"] == ["USD"]
+    assert data["complete"] is False and data["missing_rates"] == ["USD"]
+
+
+def test_budget_follows_base_currency_change(client):
+    g = cat_id(client, "Groceries")
+    client.put(f"/api/budgets/2026-11/{g}", json={"amount": 10000})               # 100 EUR
+    client.put("/api/settings", json={"base_currency": "PLN"})
+    _, groc = budget_item(client, "2026-11", "Groceries")
+    assert groc["budget"] is None and groc["budget_currency"] == "EUR" and groc["missing_rates"] == ["EUR"]
+    client.post("/api/rates", json={"from_currency": "EUR", "to_currency": "PLN", "rate": 4.25})
+    assert budget_item(client, "2026-11", "Groceries")[1]["budget"] == 42500
+
+
+def test_copy_budgets(client):
+    g, h = cat_id(client, "Groceries"), cat_id(client, "Housing")
+    assert client.get("/api/budgets?month=2026-12").json()["copy_from"] is None
+    assert client.post("/api/budgets/2026-12/copy").status_code == 404
+    client.put(f"/api/budgets/2026-10/{g}", json={"amount": 100})
+    client.put(f"/api/budgets/2026-11/{g}", json={"amount": 40000})
+    client.put(f"/api/budgets/2026-11/{h}", json={"amount": 120000})
+    assert client.get("/api/budgets?month=2026-12").json()["copy_from"] == "2026-11"
+    client.put(f"/api/budgets/2026-12/{g}", json={"amount": 45000})               # already set: kept
+    assert client.get("/api/budgets?month=2026-12").json()["copy_from"] is None    # month has budgets
+    r = client.post("/api/budgets/2026-12/copy").json()
+    assert r == {"month": "2026-12", "from": "2026-11", "copied": 1}
+    data = client.get("/api/budgets?month=2026-12").json()
+    assert {c["name"]: c["budget"] for c in data["categories"] if c["has_budget"]} == {"Groceries": 45000, "Housing": 120000}
+    assert client.post("/api/budgets/2026-12/copy?from=2026-10").json()["copied"] == 0
+
+
+def test_budgets_removed_with_category_or_type_change(client):
+    r = client.post("/api/categories", json={"name": "Hobby", "color": "#000000", "type": "expense"})
+    cid = r.json()["id"]
+    client.put(f"/api/budgets/2026-11/{cid}", json={"amount": 100})
+    client.put(f"/api/categories/{cid}", json={"name": "Hobby", "color": "#000000", "type": "income"})
+    client.put(f"/api/categories/{cid}", json={"name": "Hobby", "color": "#000000", "type": "expense"})
+    assert budget_item(client, "2026-11", "Hobby")[1]["has_budget"] is False
+    client.put(f"/api/budgets/2026-11/{cid}", json={"amount": 100})
+    assert client.delete(f"/api/categories/{cid}").status_code == 204
+    assert all(c["name"] != "Hobby" for c in client.get("/api/budgets?month=2026-11").json()["categories"])
